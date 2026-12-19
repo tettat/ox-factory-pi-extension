@@ -107,4 +107,3 @@ export function hasTokens(tokens) {
     tokens.totalWithCachedTokens
   );
 }
-

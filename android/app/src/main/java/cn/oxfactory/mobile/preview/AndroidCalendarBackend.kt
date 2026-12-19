@@ -46,7 +46,7 @@ class AndroidCalendarBackend(context:Context):CalendarBackend {
         val calendarId=body.getString("calendarId");val calendars=calendars();val calendar=(0 until calendars.length()).map {calendars.getJSONObject(it)}.firstOrNull {it.getString("id")==calendarId}
             ?: throw DeviceToolFailure("CALENDAR_NOT_FOUND")
         if(!calendar.getBoolean("canWrite"))throw DeviceToolFailure("CALENDAR_READ_ONLY")
-        
+
         val values=ContentValues().apply {
             put(E.CALENDAR_ID,calendarId.toLong());put(E.TITLE,body.getString("title"));put(E.DTSTART,body.getLong("start"));put(E.DTEND,body.getLong("end"))
             put(E.EVENT_TIMEZONE,body.getString("timeZone"));put(E.ALL_DAY,if(body.optBoolean("allDay"))1 else 0)
@@ -54,7 +54,7 @@ class AndroidCalendarBackend(context:Context):CalendarBackend {
         }
         val operations=arrayListOf(ContentProviderOperation.newInsert(E.CONTENT_URI).withValues(values).build())
         if(body.has("reminderMinutes")) {
-            
+
             operations.add(ContentProviderOperation.newInsert(R.CONTENT_URI).withValueBackReference(R.EVENT_ID,0).withValue(R.MINUTES,body.getInt("reminderMinutes")).withValue(R.METHOD,R.METHOD_ALERT).build())
         }
         val result=resolver.applyBatch(CalendarContract.AUTHORITY,operations)
