@@ -177,6 +177,8 @@ function blankProject(id) {
     aliases: [],
     truth: null,
     links: [],
+    apps: [],
+    overview: null,
     members: [],
     todos: [],
     worktrees: [],
@@ -196,6 +198,7 @@ export function readProjectEvents(workersDir) {
 
 function replayProjects(events = []) {
   const projects = new Map();
+  const apps = new Map();
   const todos = new Map();
   const worktrees = new Map();
   const members = new Map();
@@ -222,6 +225,51 @@ function replayProjects(events = []) {
       if (Array.isArray(patch.aliases)) project.aliases = dedupeBy([...project.aliases, ...normalizeList(patch.aliases)], (x) => x);
       if (patch.truth) project.truth = patch.truth;
       if (Array.isArray(patch.links)) project.links = mergeLinks(project.links, patch.links);
+      if (Array.isArray(patch.apps)) {
+        for (const rawApp of patch.apps) {
+          if (!rawApp || typeof rawApp !== "object") continue;
+          const script = clean(rawApp.script || rawApp.path);
+          if (!script) continue;
+          const label = clean(rawApp.label || rawApp.name) || "本地体验";
+          const appId = normalizeId(rawApp.id || label) || "app";
+          apps.set(`${projectId}\u0000${appId}`, {
+            id: appId,
+            label,
+            script,
+            url: clean(rawApp.url),
+            cwd: clean(rawApp.cwd),
+            note: clean(rawApp.note),
+            status: clean(rawApp.status) || "active",
+            updatedAt,
+          });
+        }
+      }
+      if ('overview' in patch) project.overview = normalizeProjectOverview(patch.overview);
+      project.updatedAt = updatedAt;
+      continue;
+    }
+
+    if (event.type === "project:app:set") {
+      const rawApp = event.app || {};
+      const appId = normalizeId(rawApp.id || rawApp.label || rawApp.name) || "app";
+      const key = `${projectId}\u0000${appId}`;
+      if (rawApp.status === "removed" || rawApp.remove === true) {
+        apps.delete(key);
+      } else {
+        const script = clean(rawApp.script || rawApp.path);
+        if (script) {
+          apps.set(key, {
+            id: appId,
+            label: clean(rawApp.label || rawApp.name) || "本地体验",
+            script,
+            url: clean(rawApp.url),
+            cwd: clean(rawApp.cwd),
+            note: clean(rawApp.note),
+            status: "active",
+            updatedAt,
+          });
+        }
+      }
       project.updatedAt = updatedAt;
       continue;
     }
@@ -259,6 +307,11 @@ function replayProjects(events = []) {
   }
 
   for (const project of projects.values()) {
+    project.apps = [...apps.entries()]
+      .filter(([key]) => key.startsWith(`${project.id}\u0000`))
+      .map(([, item]) => item)
+      .filter((item) => item.status !== "removed")
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
     project.todos = [...todos.entries()]
       .filter(([key]) => key.startsWith(`${project.id}\u0000`))
       .map(([, item]) => item)
@@ -320,6 +373,7 @@ export function upsertProject(workersDir, input = {}) {
   if (!id) throw new Error("项目 id 或 name 不能为空");
   const name = clean(input.name) || existing?.name || id;
   const patch = { name };
+  if ('overview' in input) patch.overview = normalizeProjectOverview(input.overview);
   if ("summary" in input || !existing) patch.summary = clean(input.summary);
   if ("status" in input || !existing) patch.status = normalizeProjectStatus(input.status);
   if ("priority" in input || !existing) patch.priority = clean(input.priority) || existing?.priority || "P1";
@@ -327,6 +381,7 @@ export function upsertProject(workersDir, input = {}) {
   if (aliases.length > 0) patch.aliases = aliases;
   const links = normalizeLinks(input);
   if (links.length > 0) patch.links = links;
+  if (Array.isArray(input.apps) && input.apps.length > 0) patch.apps = input.apps;
   const truth = normalizeTruth(input);
   if (truth) patch.truth = truth;
   const updatedAt = nowIso();
@@ -341,6 +396,16 @@ export function upsertProject(workersDir, input = {}) {
   };
   appendJsonl(projectsFile(workersDir), event);
   return resolveProject(workersDir, id);
+}
+
+export function normalizeProjectOverview(value) {
+  if (value == null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw Error('概览配置必须是对象');
+  const entry = String(value.entry || 'index.html').replaceAll('\\', '/').trim();
+  if (!entry || entry.length > 200 || entry.startsWith('/') || entry.includes(':') ||
+    entry.split('/').some(x => !x || x === '.' || x === '..') || !/\.html?$/i.test(entry)) throw Error('概览入口必须是专用目录内的相对 HTML 路径');
+  return { entry, title: String(value.title || '负责人概览').trim().slice(0, 80),
+    height: Math.min(1400, Math.max(320, Number(value.height) || 650)) };
 }
 
 export function setProjectTodo(workersDir, input = {}) {
@@ -471,6 +536,38 @@ export function formatProjectsMarkdown(projects = []) {
     ].map(tableCell).join(" | ").replace(/^/, "| ").replace(/$/, " |"));
   }
   return lines.join("\n");
+}
+
+export function setProjectApp(workersDir, input = {}) {
+  const projectId = resolveProjectIdOrThrow(workersDir, input.project || input.projectId || input.id);
+  const remove = Boolean(input.remove || input.status === "removed");
+  const script = clean(input.script || input.path);
+  if (!remove && !script) {
+    throw new Error("请提供启动脚本路径 --script");
+  }
+  const label = clean(input.label || input.name) || (script ? script.split(/[\\/]/).pop() : "本地体验");
+  const rawAppId = input.appId || (input.project ? input.id : "") || label;
+  const appId = normalizeId(rawAppId) || "app";
+  const updatedAt = nowIso();
+  const event = {
+    type: "project:app:set",
+    id: randomId("app_evt"),
+    projectId,
+    app: remove
+      ? { id: appId, status: "removed" }
+      : {
+          id: appId,
+          label,
+          script,
+          url: clean(input.url),
+          cwd: clean(input.cwd),
+          note: clean(input.note),
+          status: "active",
+        },
+    updatedAt,
+  };
+  appendJsonl(projectsFile(workersDir), event);
+  return resolveProject(workersDir, projectId);
 }
 
 export function formatProjectMarkdown(project) {
