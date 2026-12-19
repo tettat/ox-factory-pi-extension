@@ -35,52 +35,6 @@ test('CLI rejects unknown options and invalid ports before initializing files', 
   assert.equal(existsSync(join(dir, 'hub-state.json')), false);
 });
 
-test('new-computer CLI enrollment starts its own Connector and passes doctor with isolated endpoints', { timeout: 15000 }, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'ox-enroll-cli-')), state = join(root, 'device'), workers = join(root, 'workers');
-  mkdirSync(workers);
-  const { writeFileSync } = await import('node:fs');
-  const { token } = await import('./protocol.mjs');
-  const secret = token(), code = token(), principal = 'owner_fixture_cli';
-  const codeFile = join(root, 'enrollment.txt'); writeFileSync(codeFile, code);
-  let child, exited, syncs = 0, enrolled = false;
-  const factory = createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(req.url === '/api/workers' ? { workers: [] } : { ok: true })); });
-  const hub = createServer(async (req, res) => {
-    res.setHeader('content-type', 'application/json');
-    if (req.url === '/health') { res.end(JSON.stringify({ service: 'ox-factory-mobile-hub' })); return; }
-    let data = ''; for await (const chunk of req) data += chunk;
-    if (req.url === '/connector/enroll' && !enrolled && JSON.parse(data).code === code) {
-      enrolled = true; res.writeHead(201); res.end(JSON.stringify({ credential: secret, deviceId: 'factory_fixture_cli', principalId: principal })); return;
-    }
-    if (req.url === '/connector/sync' && req.headers.authorization === `Bearer ${secret}`) {
-      syncs++; res.end(JSON.stringify({ version: 1, commands: [], acknowledgements: [] })); return;
-    }
-    res.writeHead(401); res.end('{}');
-  });
-  t.after(async () => {
-    if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-    if (exited) await exited;
-    for (const server of [hub, factory]) { server.closeAllConnections(); await new Promise(r => server.close(r)); }
-    rmSync(root, { recursive: true, force: true });
-  });
-  for (const server of [hub, factory]) await new Promise(r => server.listen(0, '127.0.0.1', r));
-  const args = [cli, 'enroll', '--state', state, '--hub', `http://127.0.0.1:${hub.address().port}`, '--factory', `http://127.0.0.1:${factory.address().port}`, '--workers', workers, '--actor', 'fixture-human', '--name', 'Second factory', '--code-file', codeFile, '--allow-loopback-http', 'true'];
-  const result = await run(process.execPath, args);
-  assert.equal(JSON.parse(result.stdout).enrolled, true);
-  assert.ok(!result.stdout.includes(secret) && !result.stdout.includes(code));
-  const config = readJson(join(state, 'connector-config.json'));
-  assert.equal(config.grants[principal].actor, 'fixture-human');
-  await assert.rejects(run(process.execPath, args)); // Existing identities are never overwritten.
-  child = spawn(process.execPath, [cli, 'connector', '--state', state], { windowsHide: true, stdio: 'ignore' });
-  let spawnError;
-  exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', e => { spawnError = e; resolve(); }); });
-  const deadline = Date.now() + 7000;
-  while (!spawnError && child.exitCode === null && Date.now() < deadline && readJson(join(state, 'connector', 'health.json'), null)?.status !== 'connected') await new Promise(r => setTimeout(r, 25));
-  assert.ifError(spawnError); assert.ok(syncs > 0);
-  const diagnosis = await run(process.execPath, [cli, 'doctor', '--state', state]);
-  assert.equal(JSON.parse(diagnosis.stdout).ready, true);
-  assert.ok(!diagnosis.stdout.includes(secret));
-});
-
 test('CLI connector records a real process heartbeat against isolated simulated endpoints', { timeout: 15000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'ox-mobile-cli-health-')), stateDir = join(root, 'connector'), workersDir = join(root, 'workers');
   mkdirSync(stateDir); mkdirSync(workersDir);

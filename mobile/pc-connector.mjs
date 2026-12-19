@@ -4,6 +4,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve, isAbsolute } from 'node:path';
 import { writeJson } from './store.mjs';
+import { validateHubUrl } from './connector.mjs';
+import { normalizeSourceDevice } from '../source-device.mjs';
 
 const fail = code => { throw Object.assign(new Error(code), { code, status: 503 }); };
 const hostRoot = workersDir => resolve(workersDir, '..', '..');
@@ -67,4 +69,40 @@ export function pcConnectorStatus(workersDir) {
     const d = readPcDirectory(workersDir);
     return { configured: true, hub: c.hub, source: c.source, directoryFresh: !!d, devices: (d?.state.devices || []).map(x => ({ id: x.id, name: x.name, online: !!x.online, local: x.id === d.connection.localDeviceId, workers: x.workers?.length || 0 })) };
   } catch (e) { return { configured: false, error: e.code || 'PC_CONNECTOR_CONFIG_INVALID' }; }
+}
+
+// A phone's trusted request source may use another locally paired ingress than
+// the PC directory's selected ingress. Resolve an EXACT known origin without
+// changing selection, enrolling, or copying credentials between Hub origins.
+export function loadPcConnectorForSource(workersDir, sourceDevice) {
+  const source = normalizeSourceDevice(sourceDevice);
+  if (!source) return loadPcConnector(workersDir);
+  const root=hostRoot(workersDir), selected=selectorFile(workersDir), files=[];
+  if (existsSync(selected)) {
+    const s=json(selected);
+    if (s.version !== 1 || Object.keys(s).some(k => !['version','connectorConfig','runtimeState','hub'].includes(k))) fail('PC_CONNECTOR_SELECTION_INVALID');
+    files.push({file:pathFrom(root,s.connectorConfig),pinnedHub:s.hub,stateDir:pathFrom(root,s.runtimeState)});
+  }
+  for (const name of ['mobile-cloudflare','mobile-netlify','mobile-lan']) files.push({file:join(root,'.pi',name,'connector-config.json')});
+  const extra=join(root,'.pi','phone-tool-connectors.json');
+  if (existsSync(extra)) {
+    const config=json(extra);
+    if (config.version !== 1 || Object.keys(config).some(k => !['version','connectorConfigs'].includes(k)) || !Array.isArray(config.connectorConfigs) || config.connectorConfigs.length > 8) fail('PC_CONNECTOR_SELECTION_INVALID');
+    for (const file of config.connectorConfigs) files.push({file:pathFrom(root,file)});
+  }
+  const seen=new Set(), matches=[];
+  for (const entry of files) {
+    if (seen.has(entry.file) || !existsSync(entry.file)) continue;
+    seen.add(entry.file);
+    const c=json(entry.file);
+    if (c.hub !== source.hubOrigin) continue;
+    try { validateHubUrl(c.hub,c.allowInsecureLoopback === true,c.allowInsecureLanOrigin || ''); } catch { fail('PC_CONNECTOR_HUB_INVALID'); }
+    if (entry.pinnedHub && entry.pinnedHub !== c.hub) fail('PC_CONNECTOR_HUB_INVALID');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(c.credential || '')) fail('PC_CONNECTOR_CREDENTIAL_INVALID');
+    if (!isAbsolute(c.workersDir || '') || resolve(c.workersDir) !== resolve(workersDir)) fail('PC_CONNECTOR_WORKERS_MISMATCH');
+    matches.push({hub:c.hub,credential:c.credential,deviceId:c.deviceId || null,configFile:entry.file,stateDir:entry.stateDir || pathFrom(root,c.stateDir),source:'phone-origin',allowInsecureLoopback:c.allowInsecureLoopback === true,allowInsecureLanOrigin:c.allowInsecureLanOrigin || '',realtime:c.realtime === true});
+  }
+  if (!matches.length) fail('DEVICE_TOOL_HUB_NOT_CONFIGURED');
+  if (matches.some(c => c.credential !== matches[0].credential || c.deviceId !== matches[0].deviceId)) fail('DEVICE_TOOL_HUB_AMBIGUOUS');
+  return matches[0];
 }

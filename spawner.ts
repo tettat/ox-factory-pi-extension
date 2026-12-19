@@ -1,3 +1,4 @@
+import { acquireResources } from './resource-admission.mjs';
 import { readApiPrices } from "./api-cost.mjs";
 import { piProviderArgs } from "./pi-provider-invocation.mjs";
 /**
@@ -23,6 +24,9 @@ import {
 } from "./jobs.mjs";
 import { runCodexWorkerStreaming, steerCodexWorker } from "./codex-backend.mjs";
 import { runClaudeWorkerStreaming } from "./claude-backend.mjs";
+import { runZcodeWorkerStreaming } from "./zcode-backend.mjs";
+import { runAgyWorkerStreaming } from "./agy-worker.mjs";
+import { steerAgyAcp } from "./agy-acp.mjs";
 import { runKimiWorkerStreaming } from "./kimi-backend.mjs";
 import { buildWorkerSystemPrompt, buildWorkerTaskPrompt } from "./worker-prompts.mjs";
 import { scoreUserEmotion } from "./quality-metrics.mjs";
@@ -32,6 +36,7 @@ import {
   buildPiAttachmentArgs,
   orderTalkAttachmentsForMentions,
 } from "./talk-attachments.mjs";
+import { makeAgyImagePrompt } from "./agy-image-input.mjs";
 
 const OWNER_INSTANCE_ID = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -120,6 +125,8 @@ export interface SpawnResult {
   turns: number;
   inputTokens: number;
   cachedInputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   outputTokens: number;
   reasoningOutputTokens: number;
   totalTokens: number;
@@ -130,6 +137,8 @@ export interface SpawnResult {
   codexTurnId?: string;
   claudeSessionId?: string;
   kimiSessionId?: string;
+  zcodeSessionId?: string;
+  agyConversationId?: string;
 }
 
 export interface SpawnOptions {
@@ -144,6 +153,7 @@ export interface SpawnOptions {
     mimeType: string;
     size: number;
     path: string;
+    requestId?: string;
   }>;
   attachmentMentions?: Array<{
     attachmentId: string;
@@ -152,6 +162,10 @@ export interface SpawnOptions {
   signal?: AbortSignal;
   onProgress?: (text: string) => void;
   deliveryMode?: "message" | "queue" | "steer";
+  resumeActiveTurnId?: string;
+  recoveredOutput?: string;
+  agySteer?: boolean;
+  onSteerSent?: () => void;
 }
 
 function usageNumber(...values: unknown[]): number {
@@ -166,13 +180,15 @@ function usageNumber(...values: unknown[]): number {
 function addUsageToResult(result: SpawnResult, usage: any) {
   if (!usage) return;
   const inputTokens = usageNumber(usage.inputTokens, usage.input_tokens, usage.input, usage.promptTokens, usage.prompt_tokens, usage.prompt);
-  const cachedInputTokens =
-    usageNumber(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input, usage.cached) +
-    usageNumber(usage.cacheRead, usage.cache_read, usage.cache_read_tokens) +
-    usageNumber(usage.cacheWrite, usage.cache_write, usage.cache_write_tokens, usage.cacheWrite1h, usage.cache_write_1h, usage.cacheWrite5m, usage.cache_write_5m);
+  const cacheReadTokens = usageNumber(usage.cacheReadTokens, usage.cacheRead, usage.cache_read, usage.cache_read_tokens);
+  const cacheWriteTokens = usageNumber(usage.cacheWriteTokens, usage.cacheWrite, usage.cache_write, usage.cache_write_tokens);
+  const cachedInputTokens = Math.max(cacheReadTokens + cacheWriteTokens,
+    usageNumber(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input, usage.cached));
+  result.cacheReadTokens = (result.cacheReadTokens || 0) + cacheReadTokens;
+  result.cacheWriteTokens = (result.cacheWriteTokens || 0) + cacheWriteTokens;
   const outputTokens = usageNumber(usage.outputTokens, usage.output_tokens, usage.output, usage.completionTokens, usage.completion_tokens, usage.completion);
   const reasoningOutputTokens = usageNumber(usage.reasoningOutputTokens, usage.reasoning_output_tokens, usage.reasoningOutput, usage.reasoning_output);
-  const totalTokens = inputTokens + outputTokens || usageNumber(usage.totalTokens, usage.total_tokens, usage.total);
+  const totalTokens = inputTokens + cachedInputTokens + outputTokens || usageNumber(usage.totalTokens, usage.total_tokens, usage.total);
   result.inputTokens += inputTokens;
   result.cachedInputTokens += cachedInputTokens;
   result.outputTokens += outputTokens;
@@ -203,7 +219,7 @@ export async function spawnWorker(options: SpawnOptions): Promise<SpawnResult> {
 
   assertTalkImageBackendSupported(worker.backend ?? "pi", attachments);
 
-  if ((worker.backend ?? "pi") === "codex" || (worker.backend ?? "pi") === "claude" || (worker.backend ?? "pi") === "kimi") {
+  if ((worker.backend ?? "pi") === "codex" || (worker.backend ?? "pi") === "claude" || (worker.backend ?? "pi") === "kimi" || (worker.backend ?? "pi") === "zcode" || (worker.backend ?? "pi") === "agy") {
     return spawnWorkerStreaming(options, (event) => {
       if (event.type === "text") onProgress?.(event.text.slice(0, 100));
     });
@@ -343,29 +359,42 @@ export async function spawnWorker(options: SpawnOptions): Promise<SpawnResult> {
 // ─── 流式 Spawn（factory_talk 用）──────────────────────
 
 export type StreamEvent =
-  | { type: "usage"; inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningOutputTokens?: number; model?: string; tokenUsageSchema: string }
+  | { type: "usage"; cacheReadTokens?: number; cacheWriteTokens?: number; inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningOutputTokens?: number; model?: string; tokenUsageSchema: string }
   | { type: "thinking"; text: string }
   | { type: "text"; text: string }
   | { type: "tool_start"; name: string; args: unknown }
   | { type: "tool_output"; name: string; text: string }
   | { type: "tool_end"; name: string; result?: unknown; isError?: boolean }
   | { type: "codex_thread"; threadId: string; text?: string }
+  | { type: "codex_turn"; threadId: string; turnId: string }
   | { type: "claude_session"; sessionId: string; text?: string }
+  | { type: "zcode_session"; sessionId: string; text?: string }
+  | { type: "agy_session"; sessionId: string }
+  | { type: "agy_acp_ready"; sessionId: string }
   | { type: "kimi_session"; sessionId: string; text?: string }
   | { type: "compaction"; phase: "started" | "completed"; itemId?: string; text: string }
-  | { type: "done"; turns: number; inputTokens: number; cachedInputTokens?: number; outputTokens: number; reasoningOutputTokens?: number; totalTokens?: number; model?: string; exitCode?: number; stopReason?: string; text?: string; codexThreadId?: string; codexTurnId?: string; claudeSessionId?: string; kimiSessionId?: string }
+  | { type: "done"; turns: number; inputTokens: number; cachedInputTokens?: number; outputTokens: number; reasoningOutputTokens?: number; totalTokens?: number; model?: string; exitCode?: number; stopReason?: string; text?: string; codexThreadId?: string; codexTurnId?: string; claudeSessionId?: string; kimiSessionId?: string; zcodeSessionId?: string; agyConversationId?: string }
   | { type: "error"; message: string; willRetry?: boolean };
 
 export async function spawnWorkerStreaming(
   options: SpawnOptions,
   onEvent: (event: StreamEvent) => void,
 ): Promise<SpawnResult> {
-  const { worker, task, project, cwd, additionalContext, attachments = [], attachmentMentions = [], signal } = options;
+  const { worker, task, project, cwd, attachments = [], attachmentMentions = [], signal } = options;
+  const handoff = !options.resumeActiveTurnId ? worker.modelSwitchHandoff : null;
+  const additionalContext = [options.additionalContext, handoff && ("模型切换交接（历史参考，不是新的任务）：\n" + handoff)].filter(Boolean).join("\n\n") || undefined;
+  const acceptHandoff = async (result: Promise<SpawnResult>) => {
+    const outcome = await result;
+    if (handoff && outcome.exitCode === 0 && worker.modelSwitchHandoff === handoff) {
+      updateWorkerConfig(worker.id, { modelSwitchHandoff:null });
+    }
+    return outcome;
+  };
 
   assertTalkImageBackendSupported(worker.backend ?? "pi", attachments);
 
   if ((worker.backend ?? "pi") === "codex") {
-    return runCodexWorkerStreaming(
+    return acceptHandoff(runCodexWorkerStreaming(
       {
         worker,
         task,
@@ -378,9 +407,11 @@ export async function spawnWorkerStreaming(
         agentDef: getAgentDef(worker.role),
         workersDir: getWorkersDir(),
         onWorkerPatch: (patch: Partial<Worker>) => updateWorkerConfig(worker.id, patch),
+        resumeActiveTurnId: options.resumeActiveTurnId,
+        recoveredOutput: options.recoveredOutput,
       },
       onEvent,
-    ) as Promise<SpawnResult>;
+    ) as Promise<SpawnResult>);
   }
 
   if ((worker.backend ?? "pi") === "claude") {
@@ -402,6 +433,31 @@ export async function spawnWorkerStreaming(
 
   if ((worker.backend ?? "pi") === "kimi") {
     return runKimiWorkerStreaming(
+      {
+        worker,
+        task,
+        project,
+        cwd,
+        additionalContext,
+        signal,
+        agentDef: getAgentDef(worker.role),
+        workersDir: getWorkersDir(),
+        onWorkerPatch: (patch: Partial<Worker>) => updateWorkerConfig(worker.id, patch),
+      },
+      onEvent,
+    ) as Promise<SpawnResult>;
+  }
+
+  if ((worker.backend ?? "pi") === "agy") {
+    return acceptHandoff(runAgyWorkerStreaming({ worker, task, project, cwd, additionalContext, attachments, attachmentMentions, signal,
+      agentDef: getAgentDef(worker.role), workersDir: getWorkersDir(),
+      preferAcp: process.env.OX_AGY_ACP !== "0",
+      onWorkerPatch: (patch: Partial<Worker>) => updateWorkerConfig(worker.id, patch),
+    }, onEvent) as Promise<SpawnResult>);
+  }
+
+  if ((worker.backend ?? "pi") === "zcode") {
+    return runZcodeWorkerStreaming(
       {
         worker,
         task,
@@ -505,6 +561,11 @@ export async function spawnWorkerStreaming(
           if (msg.role === "assistant") {
             result.turns++;
             addUsageToResult(result, msg.usage);
+            if (msg.usage) onEvent({ type: "usage", inputTokens: result.inputTokens,
+              cachedInputTokens: result.cachedInputTokens, cacheReadTokens: result.cacheReadTokens,
+              cacheWriteTokens: result.cacheWriteTokens, outputTokens: result.outputTokens,
+              reasoningOutputTokens: result.reasoningOutputTokens, model: msg.model || result.model,
+              tokenUsageSchema: "pi-exclusive-v1" });
             if (msg.model) result.model = msg.model;
             if (msg.stopReason) result.stopReason = msg.stopReason;
             if (msg.errorMessage) result.errorMessage = msg.errorMessage;
@@ -554,6 +615,7 @@ export async function spawnWorkerStreaming(
       turns: result.turns,
       inputTokens: result.inputTokens,
       cachedInputTokens: result.cachedInputTokens,
+      cacheReadTokens: result.cacheReadTokens, cacheWriteTokens: result.cacheWriteTokens,
       outputTokens: result.outputTokens,
       reasoningOutputTokens: result.reasoningOutputTokens,
       totalTokens: result.totalTokens,
@@ -574,7 +636,7 @@ export function startWorkerJob(
   job: any,
   onEvent?: (event: StreamEvent) => void,
 ): { job: any; promise: Promise<SpawnResult> } {
-  const startedAt = new Date().toISOString();
+  const startedAt = options.resumeActiveTurnId && job.startedAt ? job.startedAt : new Date().toISOString();
   const heartbeatIntervalMs = DEFAULT_JOB_HEARTBEAT_INTERVAL_MS;
   updateJob(job, {
     status: "running",
@@ -593,29 +655,45 @@ export function startWorkerJob(
   });
 
   let lastHeartbeatMs = Date.now();
+  let waitingForResources = false;
+  let releaseResources: (() => void) | undefined;
   const heartbeat = (force = false) => {
+    if (waitingForResources) return;
     const now = Date.now();
     if (!force && now - lastHeartbeatMs < Math.max(1000, heartbeatIntervalMs / 2)) return;
     lastHeartbeatMs = now;
-    recordJobHeartbeat(job, {
-      ownerPid: process.pid,
-      ownerInstanceId: OWNER_INSTANCE_ID,
-      ownerStartedAt: startedAt,
-      heartbeatIntervalMs,
-    });
+    try {
+      recordJobHeartbeat(job, {
+        ownerPid: process.pid,
+        ownerInstanceId: OWNER_INSTANCE_ID,
+        ownerStartedAt: startedAt,
+        heartbeatIntervalMs,
+      });
+    } catch (error: any) {
+      // A failed advisory heartbeat must not throw from a timer and kill Pi.
+      // Do not hide final result/usage write failures; only this timer is best effort.
+      console.error('[factory-heartbeat]', job.id, error?.code || error?.message);
+    }
   };
   const heartbeatTimer = setInterval(() => heartbeat(true), heartbeatIntervalMs);
   (heartbeatTimer as any).unref?.();
 
   const appendLiveEvent = (event: StreamEvent) => {
     heartbeat();
+    if (event.type === "codex_turn") {
+      const current = readJob(job);
+      if (!isTerminalJob(current)) updateJob(current, {
+        codexThreadId: event.threadId, codexTurnId: event.turnId,
+      });
+    }
     if (event.type === "usage") {
       const usage = event;
       const current = readJob(job);
       if (!isTerminalJob(current)) updateJob(current, {
         inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens,
+        cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens,
         outputTokens: usage.outputTokens, reasoningOutputTokens: usage.reasoningOutputTokens,
-        model: usage.model, tokenUsageSchema: usage.tokenUsageSchema,
+        model: usage.model || current.model, tokenUsageSchema: usage.tokenUsageSchema,
         usageUpdatedAt: new Date().toISOString(),
         apiPrice: current.apiPrice || readApiPrices(getWorkersDir())[usage.model] || null,
       });
@@ -669,16 +747,43 @@ export function startWorkerJob(
     });
   };
 
-  recordQualityEmotionAsync(job, "");
+
 
   const startedMs = Date.now();
-  const run = options.deliveryMode === "steer" && (options.worker.backend ?? "pi") === "codex" && options.worker.codexActiveTurnId
+  const run = (async () => {
+    const steering = options.agySteer || (!options.resumeActiveTurnId && options.deliveryMode === 'steer' && options.worker.codexActiveTurnId);
+    if (!steering && !options.resumeActiveTurnId) {
+      releaseResources = await acquireResources({ workersDir: getWorkersDir(), jobId: job.id, signal: options.signal,
+        cancelled: () => isTerminalJob(readJob(job)),
+        onWaiting: (info: any) => {
+          waitingForResources = true;
+          updateJob(job, { status: 'queued', resourceWait: info.reason });
+          appendJobEvent(job, { type: 'resource_wait', message: '等待可用内存', ...info });
+        } });
+      if (isTerminalJob(readJob(job))) throw new Error('Job cancelled before resource admission');
+      waitingForResources = false;
+      updateJob(job, { status: 'running', resourceWait: null, heartbeatAt: new Date().toISOString() });
+    }
+    recordQualityEmotionAsync(job, "");
+    if(options.agySteer){
+      if(options.signal?.aborted)throw Error("AGY 插话已取消，未发送");
+      const imagePrompt=makeAgyImagePrompt({workersDir:getWorkersDir(),attachments:options.attachments,
+        attachmentMentions:options.attachmentMentions,task:options.task,signal:options.signal},options.task);
+      const output=await steerAgyAcp(options.worker.id,options.task,options.onSteerSent,imagePrompt);
+      return {exitCode:0,output,stderr:"",turns:0,inputTokens:0,cachedInputTokens:0,outputTokens:0,reasoningOutputTokens:0,totalTokens:0,stopReason:"stop"};
+    }
+    return !options.resumeActiveTurnId && options.deliveryMode === "steer" && (options.worker.backend ?? "pi") === "codex" && options.worker.codexActiveTurnId
     ? steerCodexWorker({ ...options, workersDir: getWorkersDir() }, (event: StreamEvent) => {
         appendLiveEvent(event);
-      }) as Promise<SpawnResult>
+      }).then(result => {
+        if(result.exitCode===0)try{options.onSteerSent?.();}catch(error:any){console.warn('[codex-steer-log]',error.message);}
+        return result as SpawnResult;
+      })
     : spawnWorkerStreaming(options, (event) => {
         appendLiveEvent(event);
       });
+
+  })();
 
   const promise = run.then((result) => {
     const elapsedSeconds = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
@@ -692,6 +797,7 @@ export function startWorkerJob(
       turns: result.turns,
       inputTokens: result.inputTokens,
       cachedInputTokens: result.cachedInputTokens,
+      cacheReadTokens: result.cacheReadTokens, cacheWriteTokens: result.cacheWriteTokens,
       outputTokens: result.outputTokens,
       reasoningOutputTokens: result.reasoningOutputTokens,
       totalTokens: result.totalTokens,
@@ -700,6 +806,8 @@ export function startWorkerJob(
       codexTurnId: result.codexTurnId,
       claudeSessionId: result.claudeSessionId,
       kimiSessionId: result.kimiSessionId,
+      zcodeSessionId: result.zcodeSessionId,
+      agyConversationId: result.agyConversationId,
       summary: result.output ? result.output.slice(0, 1000) : "",
       fullOutput: result.output || "",
     };
@@ -731,6 +839,7 @@ export function startWorkerJob(
     };
   }).finally(() => {
     clearInterval(heartbeatTimer);
+    releaseResources?.();
   });
 
   return { job, promise };

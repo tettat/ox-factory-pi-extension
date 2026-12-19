@@ -1,17 +1,37 @@
-import { buildDeviceDirectory } from './device-directory.mjs';
-import { PEER_ACTIONS, trustKey, peerAccess } from './device-trust.mjs';
 import { WEB_ASSETS } from './web-assets.mjs';
 import { createBrowserTickets, relayOrigin } from './browser-auth.mjs';
 import { createDesktopTickets } from './desktop-auth.mjs';
 import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ACTIONS, VERSION, Fault, at, fields, hash, id, roleAllows, string, token, validateAction, commandDigest, ROLES, commandPriority } from './protocol.mjs';
+import { ACTIONS, VERSION, Fault, at, fields, hash, id, roleAllows, string, token, validateAction, commandDigest, ROLES, commandPriority, privateLanHttpOrigin } from './protocol.mjs';
 import { readJson, writeJson } from './store.mjs';
 import { createPushCoordinator, validateSubscription } from './push.mjs';
 import { browserGateway } from './netlify-proxy.mjs';
+import { buildDeviceDirectory } from './device-directory.mjs';
+import { PEER_ACTIONS, trustKey, peerAccess } from './device-trust.mjs';
 import { verifyPassword } from './password.mjs';
+import { createDeviceTools, expireDeviceToolPayloads } from './device-tools.mjs';
+import { ATTENTION_MODES, attentionFields } from './web/attention.js';
+
+// A Connector heartbeat can deliver an edit receipt before the next directory
+// scan completes. Do not serve the pre-edit choice to polling phones meanwhile.
+function confirmAttention(snapshot, request, data) {
+  const patch = data?.worker;
+  if (!snapshot || !patch || patch.worker !== request?.worker ||
+      !ATTENTION_MODES.includes(patch.attention) || !Object.hasOwn(patch, 'manager') ||
+      !(Date.parse(snapshot.observedAt) <= Date.parse(data.observedAt))) return false;
+  const row = snapshot.workers.find(w => w?.id === request.worker);
+  if (!row) return false;
+  const policy = attentionFields(patch);
+  if (policy.effectiveAttention !== patch.effectiveAttention ||
+      ['attention', 'manager'].some(k => Object.hasOwn(request, k) && request[k] !== policy[k])) return false;
+  // Only policy and derived badges change. Preserve raw counts, grants and actual snapshot time.
+  Object.assign(row, policy, { humanUnreadCount: policy.effectiveAttention === 'follow' ? row.unreadCount ?? 0 : 0 });
+  return true;
+}
 
 const DAY = 86400000;
 const webDir = join(dirname(fileURLToPath(import.meta.url)), 'web');
@@ -33,18 +53,22 @@ async function body(req, max = 15 * 1024 * 1024) {
   try { return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; }
   catch { throw new Fault('INVALID_JSON'); }
 }
-export function createMobileHub({ stateFile, stateStore = null, origin, browserOrigin = origin, netlifyProxy = null, allowInsecureLoopback = false, now = Date.now, pushDriver = null, nextPollMs = 1000, maxLeasedCommands = 3, browserRelay = '' }) {
+export function createMobileHub({ stateFile, stateStore = null, origin, browserOrigin = origin, netlifyProxy = null, allowInsecureLoopback = false, allowInsecureLanOrigin = '', now = Date.now, pushDriver = null, nextPollMs = 1000, maxLeasedCommands = 3, browserRelay = '' }) {
   const configured = new URL(origin);
-  if (configured.origin !== origin || configured.username || configured.password || (configured.protocol !== 'https:' && !(allowInsecureLoopback && configured.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(configured.hostname)))) throw new Error('Use HTTPS, or explicitly allow loopback-only development');
+  const privateLan = origin === allowInsecureLanOrigin && privateLanHttpOrigin(origin);
+  if (configured.origin !== origin || configured.username || configured.password || (configured.protocol !== 'https:' && !privateLan && !(allowInsecureLoopback && configured.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(configured.hostname)))) throw new Error('Use HTTPS, or explicitly configure private LAN HTTP');
   const secure = configured.protocol === 'https:';
   const gateway = browserGateway({ origin, browserOrigin, netlifyProxy, now });
-  const cookieName = secure ? '__Host-oxmobile' : 'oxmobile-dev';
+  const cookieName = secure ? '__Host-oxmobile' : privateLan ? 'oxmobile-lan' : 'oxmobile-dev';
   const state = stateStore ? stateStore.read() : readJson(stateFile, null);
   if (!state || state.version !== VERSION) throw new Error('Initialize a separate mobile Hub state first');
   state.enrollments ||= {};
   state.deviceTrusts ||= {};
-  const persist = () => stateStore ? stateStore.write(state) : writeJson(stateFile, state);
-  const relay = relayOrigin(browserRelay, allowInsecureLoopback);
+  const events = new EventEmitter(); events.setMaxListeners(0);
+  const notify = event => queueMicrotask(() => events.emit('change', event));
+  const persist = () => { const result = stateStore ? stateStore.write(state) : writeJson(stateFile, state); queueMicrotask(() => events.emit('revalidate')); return result; };
+  const snapshotKeys = new Map();
+  const relay = relayOrigin(browserRelay, allowInsecureLoopback, allowInsecureLanOrigin);
   const browserTickets = createBrowserTickets({ state, persist, now, relay });
   const desktopTickets = createDesktopTickets({ state, persist, now, relay });
   const audit = (type, data = {}) => { state.audit.push({ time: at(), type, ...data }); state.audit = state.audit.slice(-1000); };
@@ -65,6 +89,7 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
     return d;
   }
   function canSee(s, d) { return d && !d.revokedAt && (s.devices.includes('*') || s.devices.includes(d.id)) && ROLES.includes(d.snapshot?.grants?.[s.principalId]); }
+  const deviceTools = createDeviceTools({ state, now, canSee, origin });
   function canManageSession(s, target) { return target.principalId === s.principalId && (s.devices.includes('*') || target.devices.every(d => s.devices.includes(d))); }
   const push = createPushCoordinator({ state, driver: pushDriver, persist, now, canSee });
   function activeCommand(c, d) {
@@ -86,12 +111,13 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
       if (!activeCommand(c, state.devices[c.deviceId])) {
         c.result = { ok: false, error: c.expiresAt <= now() ? 'COMMAND_EXPIRED' : 'CREDENTIAL_REVOKED', mayHaveExecuted: c.state === 'delivering' };
         c.state = 'failed'; c.finishedAt = at(); dirty = true;
+        if (c.action === 'image.upload' || c.action === 'image.upload.part') c.body.data = '';
       }
     }
     return dirty;
   }
   const attempts = new Map();
-  const server = createServer(async (req, res) => {
+  const handle = async (req, res) => {
     try {
       if (req.headers.host !== configured.host) throw new Fault('INVALID_HOST', 421);
       const url = new URL(req.url, origin), path = url.pathname;
@@ -136,6 +162,12 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
       if (path.startsWith('/connector/')) {
         if (req.method !== 'POST') throw new Fault('METHOD_NOT_ALLOWED', 405);
         const d = device(req), b = await body(req);
+        if (path.startsWith('/connector/device-tools/')) {
+          const route = path.slice('/connector/device-tools/'.length);
+          const result = deviceTools.connector(d, route, b); persist();
+          if (route === 'call') { const p = state.phoneTools.devices[b.deviceId]; if (p) notify({ topic: 'phone-tools', sessionId: p.sessionId }); }
+          return send(res, route === 'call' ? 202 : 200, result);
+        }
         if (path === '/connector/directory') {
           fields(b, []); return send(res, 200, { directory: buildDeviceDirectory(state, d, now()) });
         }
@@ -155,6 +187,7 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
           const c = { id: b.id, deviceId: target.id, sourceDeviceId: d.id, principalId: d.ownerPrincipalId,
             role: ACTIONS[b.action].role, action: b.action, body: payload, digest, createdAt: at(), expiresAt: now() + 120000, deliveryToken: token(), state: 'queued' };
           state.commands[c.id] = c; audit('peer.command.accepted', { id: c.id, sourceDeviceId: d.id, deviceId: target.id, action: c.action }); persist();
+          notify({ topic: 'commands', deviceId: target.id });
           return send(res, 202, { command: publicCommand(c) });
         }
         if (path === '/connector/peer-result') {
@@ -176,14 +209,26 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
         if (b.version !== VERSION || !Array.isArray(b.results) || b.results.length > 20) throw new Fault('PROTOCOL_MISMATCH');
         let dirty = false;
         if (b.snapshot) {
-          fields(b.snapshot, ['protocolVersion', 'observedAt', 'reachable', 'workers', 'jobs', 'tasks', 'requests', 'grants', 'usageDate', 'capabilities', 'projects', 'projectsAvailable', 'projectsTruncated']);
+          fields(b.snapshot, ['protocolVersion', 'observedAt', 'reachable', 'workers', 'jobs', 'tasks', 'requests', 'grants', 'usageDate', 'capabilities', 'projects', 'projectsAvailable', 'projectsTruncated', 'desktopApprovals']);
+          if (b.snapshot.desktopApprovals !== undefined) {
+            if (!Array.isArray(b.snapshot.desktopApprovals) || b.snapshot.desktopApprovals.length > 16) throw new Fault('INVALID_SNAPSHOT');
+            for (const a of b.snapshot.desktopApprovals) {
+              fields(a, ['requestId', 'name', 'label', 'detail', 'capabilities', 'createdAt', 'expiresAt']);
+              id(a.requestId);
+              if (typeof a.name !== 'string' || a.name.length > 80 || typeof a.label !== 'string' || a.label.length > 160 || typeof a.detail !== 'string' || a.detail.length > 4000) throw new Fault('INVALID_SNAPSHOT');
+              if (!Array.isArray(a.capabilities) || a.capabilities.length > 8 || a.capabilities.some(v => typeof v !== 'string' || v.length > 80)) throw new Fault('INVALID_SNAPSHOT');
+              if (!Number.isSafeInteger(a.createdAt) || !Number.isSafeInteger(a.expiresAt) || a.expiresAt < a.createdAt) throw new Fault('INVALID_SNAPSHOT');
+            }
+          }
           if (b.snapshot.projects !== undefined && (!Array.isArray(b.snapshot.projects) || b.snapshot.projects.length > 200)) throw new Fault('INVALID_SNAPSHOT');
           for (const flag of ['projectsAvailable', 'projectsTruncated']) if (b.snapshot[flag] !== undefined && typeof b.snapshot[flag] !== 'boolean') throw new Fault('INVALID_SNAPSHOT');
           if (b.snapshot.usageDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(b.snapshot.usageDate)) throw new Fault('INVALID_SNAPSHOT');
-          if (b.snapshot.capabilities !== undefined && (!Array.isArray(b.snapshot.capabilities) || b.snapshot.capabilities.length > 10 || b.snapshot.capabilities.some(v => typeof v !== 'string' || v.length > 80))) throw new Fault('INVALID_SNAPSHOT');
+          if (b.snapshot.capabilities !== undefined && (!Array.isArray(b.snapshot.capabilities) || b.snapshot.capabilities.length > 32 || b.snapshot.capabilities.some(v => typeof v !== 'string' || v.length > 80))) throw new Fault('INVALID_SNAPSHOT');
           if (b.snapshot.protocolVersion !== VERSION || !['workers', 'jobs', 'tasks', 'requests'].every(k => Array.isArray(b.snapshot[k]) && b.snapshot[k].length <= 500) || !b.snapshot.grants || typeof b.snapshot.grants !== 'object' || Object.values(b.snapshot.grants).some(v => !ROLES.includes(v))) throw new Fault('INVALID_SNAPSHOT');
           const previous = d.snapshot;
           d.snapshot = b.snapshot; push.enqueue(d, previous); dirty = true;
+          const key = hash(JSON.stringify({ ...b.snapshot, observedAt: undefined }));
+          if (snapshotKeys.get(d.id) !== key) { snapshotKeys.set(d.id, key); notify({ topic: 'state', deviceId: d.id }); }
         }
         if (b.reachable === false && d.snapshot) { d.snapshot.reachable = false; dirty = true; }
         d.lastSeenAt = now();
@@ -200,8 +245,13 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
           if (c.state === 'delivering') {
             c.state = r.ok ? 'done' : 'failed'; c.finishedAt = at();
             c.result = r.ok ? { ok: true, data: r.data } : { ok: false, error: /^[A-Z0-9_]{1,100}$/.test(r.error) ? r.error : 'FACTORY_OPERATION_FAILED' };
-            if (c.action === 'image.upload') c.body.data = '';
+            if (r.ok && c.action === 'worker.attention.update' && confirmAttention(d.snapshot, c.body, r.data)) {
+              snapshotKeys.delete(d.id);
+              notify({ topic: 'state', deviceId: d.id });
+            }
+            if (c.action === 'image.upload' || c.action === 'image.upload.part') c.body.data = '';
             audit('command.finished', { id: c.id, deviceId: d.id, ok: r.ok }); dirty = true;
+            notify({ topic: 'receipt', sessionId: c.sessionId, deviceId: c.sourceDeviceId, id: c.id });
           }
           acknowledgements.push(c.id);
         }
@@ -211,7 +261,7 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
           if (commands.length >= maxLeasedCommands) break;
           if (d.snapshot?.reachable && activeCommand(c, d) && (c.state === 'queued' || (c.state === 'delivering' && now() - c.leasedAt > 10000))) {
             c.state = 'delivering'; c.leasedAt = now(); dirty = true;
-            commands.push({ id: c.id, principalId: c.principalId, role: c.role, action: c.action, body: c.body, digest: c.digest, expiresAt: c.expiresAt, deliveryToken: c.deliveryToken });
+            commands.push({ ...(c.sourceDeviceId ? { sourceDeviceId: c.sourceDeviceId } : {}), ...(c.sourceDevice ? { sourceDevice: c.sourceDevice } : {}), id: c.id, principalId: c.principalId, role: c.role, action: c.action, body: c.body, digest: c.digest, expiresAt: c.expiresAt, deliveryToken: c.deliveryToken });
           }
         }
         if (dirty) persist();
@@ -255,6 +305,14 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
       }
       const s = session(req);
       if (req.method !== 'GET' && (req.headers.origin !== browserOrigin || req.headers['x-ox-csrf'] !== s.csrf)) throw new Fault('CSRF_REJECTED', 403);
+      if (path.startsWith('/api/device-tools/')) {
+        const route = path.slice('/api/device-tools/'.length);
+        if (req.method !== (route === 'status' ? 'GET' : 'POST')) throw new Fault('METHOD_NOT_ALLOWED', 405);
+        const payload = req.method === 'POST' ? await body(req, 300000) : {};
+        const result = deviceTools.session(s, route, payload); persist();
+        if (route === 'sync') for (const r of payload.results || []) { const c = state.phoneTools.commands[r.operationId]; if (c) notify({ topic: 'phone-receipt', deviceId: c.sourceDeviceId, id: c.operationId }); }
+        return send(res, 200, result);
+      }
       if (req.method === 'POST' && path === '/api/desktop-ticket') {
         const b = await body(req, 1024); fields(b, ['deviceId', 'mode']); id(b.deviceId);
         const d = state.devices[b.deviceId]; if (!canSee(s, d)) throw new Fault('DEVICE_SCOPE_DENIED', 403);
@@ -287,6 +345,9 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
       if (req.method === 'GET' && path === '/api/state') {
         if (finishStale()) persist();
         const devices = Object.values(state.devices).filter(d => canSee(s, d)).map(d => ({ id: d.id, name: d.name, online: now() - d.lastSeenAt < 20000 && d.snapshot?.reachable === true, lastSeenAt: d.lastSeenAt,
+          desktopSessions: s.role === 'owner' && d.snapshot?.grants?.[s.principalId] === 'owner' && d.snapshot?.capabilities?.includes('desktop-sessions-v1') === true,
+          accountQuota: d.snapshot?.capabilities?.includes('account-quota-v1') === true,
+          mobileDiagnostics: d.snapshot?.capabilities?.includes('mobile-diagnostics-v1') === true,
           snapshot: { ...d.snapshot, grants: undefined }, role: ROLES[Math.min(ROLES.indexOf(s.role), ROLES.indexOf(d.snapshot.grants[s.principalId]))] }));
         // Read results (especially images/history) are fetched only by command ID,
         // not retransmitted in every background snapshot poll.
@@ -300,6 +361,9 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
         if (!roleAllows(s.role, ACTIONS[b.action].role)) throw new Fault('ROLE_DENIED', 403);
         const d = state.devices[b.deviceId];
         if (!canSee(s, d) || !roleAllows(d.snapshot.grants[s.principalId], ACTIONS[b.action].role)) throw new Fault('DEVICE_SCOPE_DENIED', 403);
+        if (b.action.startsWith('session.') && !d.snapshot?.capabilities?.includes('desktop-sessions-v1')) throw new Fault('SESSION_UNSUPPORTED', 409);
+        if (b.action==='diagnostics.report' && !d.snapshot?.capabilities?.includes('mobile-diagnostics-v1')) throw new Fault('DIAGNOSTICS_UNSUPPORTED',409);
+        if (b.action==='usage.read' && payload.section==='accountQuota' && !d.snapshot?.capabilities?.includes('account-quota-v1')) throw new Fault('ACCOUNT_QUOTA_UNSUPPORTED',409);
         const existing = state.commands[b.id];
         if (existing) {
           if (existing.sessionId !== s.id || existing.digest !== digest || existing.deviceId !== d.id) throw new Fault('IDEMPOTENCY_CONFLICT', 409);
@@ -312,14 +376,35 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
         // reads use the normal queue and take priority at the next lease.
         if (b.background && Object.values(state.commands).some(c => c.deviceId === d.id && c.background && ['queued', 'delivering'].includes(c.state) && activeCommand(c, d))) throw new Fault('BACKGROUND_BUSY', 429);
         if (Object.keys(state.commands).length >= 10000) throw new Fault('HUB_RETENTION_LIMIT', 503);
+        if (b.action === 'image.read.part') {
+          // The next offset acknowledges the preceding part in this preview.
+          // Do not retain a whole 50 MiB image in the shared Hub JSON snapshot.
+          for (const previous of Object.values(state.commands)) if (previous.action === b.action && previous.sessionId === s.id && previous.deviceId === d.id && previous.body.readId === payload.readId && previous.body.worker === payload.worker && previous.body.attachmentId === payload.attachmentId && previous.body.offset < payload.offset && ['done', 'failed'].includes(previous.state)) delete state.commands[previous.id];
+        }
         const c = { id: b.id, deviceId: d.id, principalId: s.principalId, sessionId: s.id, role: s.role, action: b.action, body: payload, digest, ...(b.background ? { background: true } : {}),
+          ...(['talk.send', 'task.assign'].includes(b.action) && deviceTools.source(s) ? { sourceDevice: deviceTools.source(s) } : {}),
           createdAt: at(), expiresAt: now() + 120000, deliveryToken: token(), state: 'queued' };
         state.commands[c.id] = c; audit('command.accepted', { id: c.id, action: c.action, deviceId: d.id, sessionId: s.id }); persist();
+        notify({ topic: 'commands', deviceId: d.id });
         return send(res, 202, { command: publicCommand(c) });
+      }
+      if (req.method === 'POST' && /^\/api\/commands\/[^/]+\/ack$/.test(path)) {
+        fields(await body(req, 1024), []);
+        const c = state.commands[path.split('/')[3]];
+        if (!c || c.sessionId !== s.id || !canSee(s, state.devices[c.deviceId])) throw new Fault('NOT_FOUND', 404);
+        if (!['image.read', 'image.read.part', 'image.preview'].includes(c.action) || !['done', 'failed'].includes(c.state)) throw new Fault('ACK_NOT_ALLOWED', 409);
+        // Keep the idempotency tombstone, not the image. Acknowledge only after
+        // the client has verified and durably saved its bytes.
+        c.result = { ok: true, data: { released: true } }; persist();
+        return send(res, 200, { ok: true });
       }
       if (req.method === 'GET' && path.startsWith('/api/commands/')) {
         const c = state.commands[path.slice('/api/commands/'.length)];
         if (!c || c.sessionId !== s.id || !canSee(s, state.devices[c.deviceId])) throw new Fault('NOT_FOUND', 404);
+        // Do not return a cached conversation after the owner's local grant was downgraded.
+        if (c.action?.startsWith('session.') && (s.role !== 'owner' || state.devices[c.deviceId].snapshot?.grants?.[s.principalId] !== 'owner')) {
+          throw new Fault('DEVICE_SCOPE_DENIED', 403);
+        }
         if (finishStale()) persist();
         return send(res, 200, { command: publicCommand(c) });
       }
@@ -372,7 +457,20 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
       }
       throw new Fault('NOT_FOUND', 404);
     } catch (error) { if (!res.headersSent) send(res, error instanceof Fault ? error.status : 500, { error: error instanceof Fault ? error.code : 'INTERNAL_ERROR' }); else res.end(); }
-  });
+  };
+  const server = createServer(handle);
   server.requestTimeout = 30000; server.headersTimeout = 10000; server.keepAliveTimeout = 5000;
-  return { server, state, persist, push };
+  let deviceToolSweep;
+  server.once('listening', () => { deviceToolSweep = setInterval(() => { try { if (expireDeviceToolPayloads(state, now())) persist(); } catch {} }, 30000); deviceToolSweep.unref(); });
+  server.once('close', () => clearInterval(deviceToolSweep));
+  const authorize = (req, kind) => {
+    if (req.headers.host !== configured.host || (kind === 'phone' ? req.headers.origin !== browserOrigin : req.headers.origin && req.headers.origin !== origin)) throw new Fault('ORIGIN_REJECTED', 403);
+    return kind === 'phone' ? session(req) : device(req);
+  };
+  const visible = (req, kind, event) => {
+    const actor = authorize(req, kind);
+    return kind === 'connector' ? event.deviceId === actor.id && event.topic !== 'state' :
+      event.sessionId === actor.id || event.topic === 'state' && canSee(actor, state.devices[event.deviceId]);
+  };
+  return { server, state, persist, push, handle, realtime: { events, authorize, visible } };
 }

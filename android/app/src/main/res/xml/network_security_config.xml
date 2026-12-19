@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <!-- LAN hubs use the private CA that the user explicitly installs. Never trust-all. -->
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+    <!-- Explicit home-LAN exception. Public destinations and other hosts stay TLS-only. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.50.10</domain>
+    </domain-config>
+</network-security-config>

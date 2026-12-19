@@ -1,14 +1,78 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
 
-const registryCache = { map: null, file: null, mtime: 0 };
+const registryCache = { map: null, file: null, mtime: 0, overrideFile: null, overrideMtime: 0 };
+
+function withFileLock(lockFile, fn) {
+  mkdirSync(dirname(lockFile), { recursive: true });
+  let fd = null;
+  const deadline = Date.now() + 3000;
+  while (fd == null) {
+    try {
+      fd = openSync(lockFile, "wx");
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        if (Date.now() - statSync(lockFile).mtimeMs > 15_000) unlinkSync(lockFile);
+      } catch {}
+      if (Date.now() >= deadline) throw new Error("文件锁争用超时，请重试");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { closeSync(fd); } catch {}
+    try { unlinkSync(lockFile); } catch {}
+  }
+}
+
+export function workerOverridesFile(workersDir) {
+  return join(resolve(workersDir), "kernel-worker-overrides.json");
+}
+
+export function readWorkerOverrides(workersDir) {
+  if (!workersDir) return {};
+  const file = workerOverridesFile(workersDir);
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    return parsed && typeof parsed.workers === "object" && !Array.isArray(parsed.workers) ? parsed.workers : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveWorkerOverride(workersDir, workerId, patch) {
+  if (!workersDir || !workerId || !patch || typeof patch !== "object") return;
+  const file = workerOverridesFile(workersDir);
+  const lockFile = `${file}.lock`;
+  return withFileLock(lockFile, () => {
+    const current = readWorkerOverrides(workersDir);
+    const next = { ...(current[workerId] || {}) };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+    }
+    const payload = { version: 1, updatedAt: new Date().toISOString(), workers: { ...current, [workerId]: next } };
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+    renameSync(tmp, file);
+    registryCache.map = null;
+    return next;
+  });
+}
 
 export function findMainSessionFile(workersDir) {
   const configured = process.env.OX_FACTORY_MAIN_SESSION_FILE;
   if (configured) return existsSync(resolve(configured)) ? resolve(configured) : null;
+  const serviceMain = resolve(workersDir, "..", "service", "main.jsonl");
+  if (existsSync(serviceMain)) return serviceMain;
   const projectRoot = resolve(workersDir, "..", "..");
-  const sanitized = projectRoot.replace(/^\//, "").replace(/\//g, "-");
+  const sanitized = projectRoot.replace(/^[\\/]+/, "").replace(/[\\/:]+/g, "-");
   const sessionDirName = "--" + sanitized + "--";
   const mainSessionDir = join(homedir(), ".pi", "agent", "sessions", sessionDirName);
   if (!existsSync(mainSessionDir)) return null;
@@ -45,9 +109,18 @@ function applyWorkerPatch(worker, data) {
     "claudeDisallowedTools",
     "claudeBare",
     "kimiSessionId",
+    "zcodeSessionId",
     "kimiSessionInitialized",
+    "zcodeSessionInitialized",
     "kimiCwd",
+    "zcodeCwd",
     "kimiCommand",
+    "zcodeCommand",
+    "zcodeConfigFile",
+    "agyConversationId",
+    "agySessionInitialized",
+    "agyCwd",
+    "modelSwitchHandoff",
     "sessionFile",
   ];
   for (const field of fields) {
@@ -124,12 +197,29 @@ export function getWorkerRegistrySnapshot(workersDir) {
   const sessionFile = findMainSessionFile(workersDir);
   if (!sessionFile) return new Map();
   const mtime = statSync(sessionFile).mtimeMs;
-  if (registryCache.map && registryCache.file === sessionFile && registryCache.mtime === mtime) {
+  const overrideFile = workerOverridesFile(workersDir);
+  const overrideMtime = existsSync(overrideFile) ? statSync(overrideFile).mtimeMs : 0;
+  if (
+    registryCache.map &&
+    registryCache.file === sessionFile &&
+    registryCache.mtime === mtime &&
+    registryCache.overrideFile === overrideFile &&
+    registryCache.overrideMtime === overrideMtime
+  ) {
     return registryCache.map;
   }
   const map = scanWorkerEntriesFromFile(sessionFile);
+  const overrides = readWorkerOverrides(workersDir);
+  for (const [workerId, patch] of Object.entries(overrides)) {
+    const worker = map.get(workerId);
+    if (worker && patch && typeof patch === "object") {
+      applyWorkerPatch(worker, patch);
+    }
+  }
   registryCache.map = map;
   registryCache.file = sessionFile;
   registryCache.mtime = mtime;
+  registryCache.overrideFile = overrideFile;
+  registryCache.overrideMtime = overrideMtime;
   return map;
 }

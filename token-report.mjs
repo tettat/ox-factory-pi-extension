@@ -1,3 +1,6 @@
+import { readJobUsageEvents } from './job-usage-events.mjs';
+import { zeroTokens, normalizeTokens, addTokens, hasTokens } from './token-usage.mjs';
+import { readUsageJournal, usageJournalPath, usageDate } from './token-usage-journal.mjs';
 import {
   existsSync,
   readFileSync,
@@ -8,141 +11,9 @@ import { basename, join } from "node:path";
 
 import { listJobs } from "./jobs.mjs";
 
-function pad2(value) {
-  return String(value).padStart(2, "0");
-}
-
 export function localDateString(value = new Date()) {
   if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-}
-
-function touchesDate(record, date) {
-  return touchedDates(record).includes(date);
-}
-
-function touchedDates(record) {
-  return [...new Set([
-    record?.timestamp,
-    record?.time,
-    record?.date,
-    record?.createdAt,
-    record?.startedAt,
-    record?.updatedAt,
-    record?.finishedAt,
-  ].filter(Boolean).map(localDateString).filter(Boolean))];
-}
-
-function zeroTokens() {
-  return {
-    inputTokens: 0,
-    uncachedInputTokens: 0,
-    cachedInputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    outputTokens: 0,
-    reasoningOutputTokens: 0,
-    totalTokens: 0,
-    totalWithCachedTokens: 0,
-  };
-}
-
-function numeric(value) {
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : 0;
-}
-
-function firstNumber(...values) {
-  for (const value of values) {
-    if (value == null) continue;
-    const numberValue = Number(value);
-    if (Number.isFinite(numberValue)) return numberValue;
-  }
-  return 0;
-}
-
-function normalizeTokens(inputOrUsage, output, total) {
-  if (inputOrUsage && typeof inputOrUsage === "object") {
-    const usage = inputOrUsage;
-    const rawInputTokens = firstNumber(usage.inputTokens, usage.input_tokens, usage.input, usage.promptTokens, usage.prompt_tokens, usage.prompt);
-    const aggregateCachedInputTokens = firstNumber(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input, usage.cached);
-    const cacheReadTokens = firstNumber(
-      usage.cacheReadInputTokens,
-      usage.cache_read_input_tokens,
-      usage.cacheRead,
-      usage.cache_read,
-      usage.cache_read_tokens,
-    );
-    const cacheWriteTokens = firstNumber(
-      usage.cacheWrite,
-      usage.cache_write,
-      usage.cache_write_tokens,
-    ) + firstNumber(usage.cacheWrite1h, usage.cache_write_1h) + firstNumber(usage.cacheWrite5m, usage.cache_write_5m);
-    // Providers expose two incompatible input schemas:
-    // - Codex app-server: inputTokens already includes cached input.
-    // - Pi/Claude-style usage: input is uncached and cacheRead/cacheWrite are separate.
-    // Normalize reports to one schema where inputTokens includes cache exactly once.
-    const inclusiveInput = usage.tokenUsageSchema === "codex-inclusive-v1"
-      || Boolean(usage.codexThreadId || usage.codexTurnId)
-      || Object.hasOwn(usage, "uncachedInputTokens");
-    const cachedInputTokens = cacheReadTokens || cacheWriteTokens
-      ? cacheReadTokens + cacheWriteTokens
-      : aggregateCachedInputTokens;
-    const uncachedInputTokens = inclusiveInput
-      ? Math.max(0, rawInputTokens - cachedInputTokens)
-      : rawInputTokens;
-    const inputTokens = inclusiveInput
-      ? rawInputTokens
-      : rawInputTokens + cachedInputTokens;
-    const outputTokens = firstNumber(usage.outputTokens, usage.output_tokens, usage.output, usage.completionTokens, usage.completion_tokens, usage.completion);
-    const reasoningOutputTokens = firstNumber(usage.reasoningOutputTokens, usage.reasoning_output_tokens, usage.reasoningOutput, usage.reasoning_output);
-    const totalTokens = inputTokens + outputTokens || firstNumber(usage.totalTokens, usage.total_tokens, usage.total);
-    // Compatibility alias retained for old clients. It is intentionally equal to
-    // totalTokens: cachedInputTokens is a subset of normalized inputTokens.
-    const totalWithCachedTokens = totalTokens;
-    return { inputTokens, uncachedInputTokens, cachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningOutputTokens, totalTokens, totalWithCachedTokens };
-  }
-
-  const inputTokens = numeric(inputOrUsage);
-  const outputTokens = numeric(output);
-  const totalTokens = total == null ? inputTokens + outputTokens : numeric(total);
-  return {
-    inputTokens,
-    uncachedInputTokens: inputTokens,
-    cachedInputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    outputTokens,
-    reasoningOutputTokens: 0,
-    totalTokens,
-    totalWithCachedTokens: inputTokens + outputTokens,
-  };
-}
-
-function addTokens(target, inputOrUsage, output, total) {
-  const usage = normalizeTokens(inputOrUsage, output, total);
-  target.inputTokens += usage.inputTokens;
-  target.uncachedInputTokens += usage.uncachedInputTokens;
-  target.cachedInputTokens += usage.cachedInputTokens;
-  target.cacheReadTokens += usage.cacheReadTokens;
-  target.cacheWriteTokens += usage.cacheWriteTokens;
-  target.outputTokens += usage.outputTokens;
-  target.reasoningOutputTokens += usage.reasoningOutputTokens;
-  target.totalTokens += usage.totalTokens;
-  target.totalWithCachedTokens += usage.totalWithCachedTokens;
-}
-
-function hasTokens(tokens) {
-  return Boolean(
-    tokens.inputTokens ||
-    tokens.cachedInputTokens ||
-    tokens.outputTokens ||
-    tokens.reasoningOutputTokens ||
-    tokens.totalTokens ||
-    tokens.totalWithCachedTokens
-  );
+  return usageDate(value);
 }
 
 function createWorkerSummary(worker) {
@@ -180,7 +51,7 @@ function readJsonl(file) {
 
 function tokenSourceFingerprint(workersDir) {
   const parts = [];
-  for (const [dirName, suffix] of [["sessions", ".jsonl"], ["jobs", ".json"]]) {
+  for (const [dirName, suffix] of [["sessions", ".jsonl"], ["jobs", ".json"], ["token-usage", ".jsonl"], ["events", ".jsonl"]]) {
     const dir = join(workersDir, dirName);
     if (!existsSync(dir)) {
       parts.push(`${dirName}:missing`);
@@ -208,74 +79,79 @@ function extractSessionUsage(entry) {
   return normalizeTokens(usage);
 }
 
-function summarizeSessions(workersDir, date, workerMap, warnings) {
-  const sessionsDir = join(workersDir, "sessions");
-  if (!existsSync(sessionsDir)) return;
-  for (const name of readdirSync(sessionsDir)) {
-    if (!name.endsWith(".jsonl")) continue;
-    const worker = basename(name, ".jsonl");
-    const file = join(sessionsDir, name);
-    const result = readJsonl(file);
-    warnings.push(...result.warnings);
-    const summary = ensureWorker(workerMap, worker);
-    for (const entry of result.entries) {
-      if (!touchesDate(entry, date)) continue;
-      if (entry.type !== "message") continue;
-      if (entry.message?.role !== "assistant") continue;
-      const usage = extractSessionUsage(entry);
-      if (!usage) continue;
-      addTokens(summary.session, usage);
-    }
-  }
-}
-
-function summarizeJobs(workersDir, date, workerMap) {
-  const jobs = listJobs(workersDir, { limit: 100000 }).filter((job) => touchesDate(job, date));
-  for (const job of jobs) {
-    const summary = ensureWorker(workerMap, job.worker);
-    addTokens(summary.job, job);
-  }
-}
-
 const tokenIndexCache = new Map();
 
 function buildTokenIndex(workersDir) {
-  const dates = new Map();
-  const warnings = [];
-  const knownSessionWorkers = new Set();
-
+  const dates = new Map(), warnings = [], knownSessionWorkers = new Set();
+  const jobs = listJobs(workersDir, { limit: 100000 });
+  const journals = new Map(jobs.map(job => {
+    const journal = readUsageJournal(usageJournalPath(workersDir, job.id));
+    return [job.id, journal.snapshots.length ? journal : readJobUsageEvents(job)];
+  }));
   const ensureDateWorker = (date, worker) => {
     if (!dates.has(date)) dates.set(date, new Map());
-    return ensureWorker(dates.get(date), worker);
+    const summary = ensureWorker(dates.get(date), worker);
+    summary.accounted = true;
+    return summary;
   };
-
+  const entryTime = e => e.timestamp || e.time || e.message?.timestamp;
+  const within = (time, job) => {
+    const t = new Date(time).getTime(), start = new Date(job.startedAt || job.createdAt).getTime();
+    const end = job.finishedAt ? new Date(job.finishedAt).getTime() : Infinity;
+    return Number.isFinite(t) && Number.isFinite(start) && t >= start && t <= end;
+  };
+  const sessionEntries = new Map();
   const sessionsDir = join(workersDir, "sessions");
-  if (existsSync(sessionsDir)) {
-    for (const name of readdirSync(sessionsDir)) {
-      if (!name.endsWith(".jsonl")) continue;
-      const worker = basename(name, ".jsonl");
-      knownSessionWorkers.add(worker);
-      const file = join(sessionsDir, name);
-      const result = readJsonl(file);
-      warnings.push(...result.warnings);
-      for (const entry of result.entries) {
-        if (entry.type !== "message") continue;
-        if (entry.message?.role !== "assistant") continue;
-        const usage = extractSessionUsage(entry);
-        if (!usage) continue;
-        for (const date of touchedDates(entry)) {
-          addTokens(ensureDateWorker(date, worker).session, usage);
+  if (existsSync(sessionsDir)) for (const name of readdirSync(sessionsDir)) {
+    if (!name.endsWith('.jsonl')) continue;
+    const worker = basename(name, '.jsonl'); knownSessionWorkers.add(worker);
+    const file = join(sessionsDir, name), result = readJsonl(file);
+    warnings.push(...result.warnings);
+    const entries = result.entries.filter(e => e.type === 'message' && e.message?.role === 'assistant' && extractSessionUsage(e));
+    sessionEntries.set(worker, entries);
+    const covered = jobs.filter(j => j.worker === worker && j.sessionFile &&
+      j.sessionFile.replaceAll('\\', '/').toLowerCase() === file.replaceAll('\\', '/').toLowerCase() && journals.get(j.id).snapshots.length);
+    for (const entry of entries) {
+      // A journal checkpoint and its Pi session message are the same paid usage.
+      if (covered.some(j => within(entryTime(entry), j))) continue;
+      const date = localDateString(entryTime(entry)); if (!date) continue;
+      addTokens(ensureDateWorker(date, worker).session, extractSessionUsage(entry));
+    }
+  }
+  for (const job of jobs) {
+    const journal = journals.get(job.id);
+    warnings.push(...journal.warnings);
+    if (journal.snapshots.length) {
+      const final = normalizeTokens(job), checkpoint = journal.snapshots.at(-1).total;
+      const mismatch = ['inputTokens', 'cachedInputTokens', 'outputTokens'].some(k => final[k] !== checkpoint[k]);
+      for (const row of journal.snapshots) {
+        const summary = ensureDateWorker(localDateString(row.time), job.worker);
+        // Unbound historical imports cannot be matched to a specific session.
+        // Prefer the session on that day, explicitly flag ambiguity rather than sum twice.
+        if (!job.sessionFile && (sessionEntries.get(job.worker) || []).some(e => localDateString(entryTime(e)) === localDateString(row.time))) {
+          summary.warnings.push('历史 job 未绑定 session，可能与 session 重复；该日优先 session，未重复相加。');
+          continue;
         }
+        addTokens(summary.job, row.delta);
+        summary.lastUsageAt = [summary.lastUsageAt, row.time].filter(Boolean).sort().at(-1);
+        summary.live = summary.live || job.status === 'running';
+        summary.usageIncomplete = summary.usageIncomplete || Boolean(job.usageIncomplete) || mismatch;
+        if (mismatch) summary.warnings.push('任务累计与用量流水不一致：暂按流水已确认值统计，需核对；未自动补账。');
+        if (row.quality === 'legacy-baseline') summary.warnings.push('升级前累计用量只能按最后记录日期归账，无法精确拆日。');
       }
+      continue;
     }
+    if (!hasTokens(normalizeTokens(job))) continue;
+    const entries = sessionEntries.get(job.worker) || [];
+    // Legacy Pi jobs: prefer actual timestamped session usage, never add both.
+    if (entries.some(e => within(entryTime(e), job))) continue;
+    const date = localDateString(job.startedAt || job.createdAt || job.finishedAt);
+    if (!date) continue;
+    const summary = ensureDateWorker(date, job.worker);
+    addTokens(summary.job, job);
+    summary.warnings.push('历史任务缺少用量流水：整笔仅归入开始日期，不重复计入其他日期；跨天分布未知。');
+    summary.usageIncomplete = summary.usageIncomplete || ['failed', 'aborted', 'stale'].includes(job.status);
   }
-
-  for (const job of listJobs(workersDir, { limit: 100000 })) {
-    for (const date of touchedDates(job)) {
-      addTokens(ensureDateWorker(date, job.worker).job, job);
-    }
-  }
-
   return { dates, warnings, knownSessionWorkers };
 }
 
@@ -295,6 +171,8 @@ function cloneTokens(tokens) {
 function cloneSummary(summary) {
   return {
     worker: summary.worker,
+    accounted: summary.accounted, lastUsageAt: summary.lastUsageAt,
+    live: Boolean(summary.live), usageIncomplete: Boolean(summary.usageIncomplete),
     session: cloneTokens(summary.session),
     job: cloneTokens(summary.job),
     reported: zeroTokens(),
@@ -335,6 +213,16 @@ function buildReportFromIndex(index, { date, worker } = {}) {
 }
 
 function chooseReported(summary) {
+  if (summary.accounted) {
+    summary.reported = zeroTokens();
+    addTokens(summary.reported, summary.session); addTokens(summary.reported, summary.job);
+    summary.source = hasTokens(summary.session) && hasTokens(summary.job) ? 'session+usage' : hasTokens(summary.session) ? 'session' : hasTokens(summary.job) ? 'usage' : 'none';
+    if (summary.reported.cachedInputTokens > summary.reported.cacheReadTokens + summary.reported.cacheWriteTokens)
+      summary.warnings.push('部分服务只报告缓存合计，无法进一步区分读取与写入；未将未知部分当作零。');
+    if (summary.live) summary.warnings.push('执行中：仅包含服务已报告的用量。');
+    if (summary.usageIncomplete) summary.warnings.push('用量可能不完整：任务异常退出或出现计数回退，已保留确认消耗。');
+    return;
+  }
   if (hasTokens(summary.session)) {
     summary.reported = { ...summary.session };
     summary.source = "session";
@@ -370,11 +258,11 @@ export function buildFactoryTokenTrend({ workersDir, days = 7, endDate = new Dat
   const normalizedDays = Math.min(60, Math.max(1, Number(days) || 7));
   const index = getTokenIndex(workersDir);
   const dayList = [];
-  const today = endDate instanceof Date ? endDate : new Date(endDate);
+  const today = new Date(localDateString(endDate) + 'T00:00:00Z');
   for (let i = normalizedDays - 1; i >= 0; i--) {
     const d = new Date(today);
-    d.setDate(today.getDate() - i);
-    const dateStr = localDateString(d);
+    d.setUTCDate(today.getUTCDate() - i);
+    const dateStr = d.toISOString().slice(0, 10);
     const r = buildReportFromIndex(index, { date: dateStr });
     dayList.push({
       date: dateStr,

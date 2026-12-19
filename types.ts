@@ -8,7 +8,7 @@ export const ALL_ROLES: WorkerRole[] = ["programmer", "tester", "reviewer", "for
 
 export type WorkerStatus = "idle" | "working" | "vacation" | "fired";
 
-export type WorkerBackend = "pi" | "codex" | "claude" | "kimi";
+export type WorkerBackend = "pi" | "codex" | "claude" | "kimi" | "zcode" | "agy";
 
 export interface ProjectRecord {
   project: string;
@@ -57,6 +57,7 @@ export interface Worker {
   codexApprovalPolicy?: "untrusted" | "on-failure" | "on-request" | "never";
   codexSandbox?: "read-only" | "workspace-write" | "danger-full-access";
   codexThreadHandoff?: string | null;
+  modelSwitchHandoff?: string | null;
   codexActiveTurnId?: string | null;
   claudeSessionId?: string | null;
   claudeSessionInitialized?: boolean;
@@ -68,9 +69,17 @@ export interface Worker {
   claudeDisallowedTools?: string[] | string;
   claudeBare?: boolean;
   kimiSessionId?: string | null;
+  zcodeSessionId?: string | null;
   kimiSessionInitialized?: boolean;
+  zcodeSessionInitialized?: boolean;
   kimiCwd?: string | null;
+  zcodeCwd?: string | null;
   kimiCommand?: string;
+  zcodeCommand?: string;
+  zcodeConfigFile?: string;
+  agyConversationId?: string | null;
+  agySessionInitialized?: boolean;
+  agyCwd?: string | null;
   status: WorkerStatus;
   hired: string;
   projects: ProjectRecord[];

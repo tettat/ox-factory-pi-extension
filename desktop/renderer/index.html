@@ -1,0 +1,2178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>牛马工厂</title>
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="shell.css">
+  <script defer src="vendor/katex/katex.min.js"></script>
+  <script defer src="format.js"></script>
+  <script defer src="flows-model.js"></script>
+  <script defer src="state.js"></script>
+  <script defer src="flows-view.js"></script>
+  <script defer src="workspace-views.js"></script>
+  <script defer src="shell.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至主内容</a>
+
+  <div id="app" class="app-shell">
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+    <!-- Global Full-Height Left Sidebar (top-to-bottom on desktop; slide-over drawer <= 760px) -->
+    <aside id="sidebar" class="sidebar" aria-label="全局导航">
+      <div class="sidebar-header">
+        <button id="titlebar-brand-btn" type="button" class="brand-button" aria-label="打开工作台" title="工作台">
+          <img src="logo.svg" alt="" class="brand-logo" width="20" height="20">
+          <span class="brand-name">牛马工厂</span>
+        </button>
+        <div class="sidebar-drag-spacer" aria-hidden="true"></div>
+        <button id="sidebar-close" type="button" class="icon-btn sidebar-close-btn" aria-label="收起侧边栏" title="收起侧边栏 (Esc)">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-actions">
+        <div id="new-menu-wrap" class="sidebar-new-wrap">
+          <button
+            id="new-session-btn"
+            type="button"
+            class="primary-btn full-width sidebar-new-btn"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="new-menu-popover"
+            title="新建会话或员工 (Ctrl+N)"
+          >
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+              <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            </svg>
+            <span class="sidebar-new-label">新建</span>
+            <kbd class="kbd-hint">Ctrl+N</kbd>
+            <svg class="sidebar-new-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M4.5 6.5L8 10l3.5-3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+
+          <div id="new-menu-popover" class="new-menu-popover" role="menu" aria-label="新建选项" hidden>
+            <button id="new-menu-session-btn" type="button" role="menuitem" class="new-menu-item" data-new-kind="session">
+              <span class="new-menu-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="15" height="15">
+                  <path d="M4.2 5.2A2.2 2.2 0 0 1 6.4 3h7.2a2.2 2.2 0 0 1 2.2 2.2v6.6a2.2 2.2 0 0 1-2.2 2.2H8.4L4.8 16.8a.4.4 0 0 1-.6-.34V5.2z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </span>
+              <span class="new-menu-copy">
+                <span class="new-menu-title">会话</span>
+                <span class="new-menu-desc">新建本机 AI 会话</span>
+              </span>
+              <kbd class="new-menu-kbd">Enter</kbd>
+            </button>
+            <button id="new-menu-employee-btn" type="button" role="menuitem" class="new-menu-item" data-new-kind="employee">
+              <span class="new-menu-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="15" height="15">
+                  <circle cx="8.5" cy="7" r="2.8" stroke="currentColor" stroke-width="1.5" fill="none"/>
+                  <path d="M3.5 16c.5-2.6 2.5-4.1 5-4.1s4.5 1.5 5 4.1M15 6.5v5M12.5 9h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+                </svg>
+              </span>
+              <span class="new-menu-copy">
+                <span class="new-menu-title">员工</span>
+                <span id="new-menu-employee-desc" class="new-menu-desc">提交正式员工入职申请</span>
+              </span>
+              <kbd class="new-menu-kbd">2</kbd>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Clear Separation: Sessions vs Employees -->
+      <div class="sidebar-switcher" role="tablist" aria-label="会话与员工">
+        <button id="nav-tab-sessions" type="button" role="tab" class="switcher-btn" aria-selected="true" aria-controls="sidebar-panel-sessions">
+          <span>会话</span>
+          <span id="sessions-count" class="switcher-count">0</span>
+        </button>
+        <button id="nav-tab-library" type="button" role="tab" class="switcher-btn" aria-selected="false" aria-controls="sidebar-panel-library">
+          <span>员工</span>
+          <span id="library-count" class="switcher-count" hidden>0</span>
+        </button>
+      </div>
+
+      <!-- Sidebar Panel 1: Sessions -->
+      <div id="sidebar-panel-sessions" class="sidebar-panel" role="tabpanel" aria-labelledby="nav-tab-sessions">
+        <div class="sidebar-scroll" id="sessions-scroll">
+          <div id="sessions-error" class="inline-alert" role="alert" hidden>
+            <p id="sessions-error-text"></p>
+            <button id="sessions-retry" type="button" class="text-btn">重试</button>
+          </div>
+
+          <ul id="sessions-list" class="session-list" aria-label="会话列表"></ul>
+
+          <div id="sessions-empty" class="sidebar-empty" hidden>
+            <p class="empty-title">还没有会话</p>
+            <p class="empty-desc" id="sessions-empty-desc">点击上方「新建」开始。</p>
+          </div>
+
+          <div id="sessions-more-wrap" class="list-more-wrap" hidden>
+            <button id="sessions-more-btn" type="button" class="ghost-btn full-width compact-btn">加载更多</button>
+          </div>
+
+          <section id="archived-sessions-section" class="archived-section" aria-label="已归档会话" hidden>
+            <button id="archived-toggle-btn" type="button" class="archived-toggle-btn" aria-expanded="false" aria-controls="archived-panel">
+              <span class="archived-toggle-left">
+                <svg class="archived-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                  <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+                <span>已归档</span>
+              </span>
+              <span id="archived-count" class="archived-count" hidden>0</span>
+            </button>
+            <div id="archived-panel" class="archived-panel" hidden>
+              <div id="archived-error" class="inline-alert" role="alert" hidden>
+                <p id="archived-error-text"></p>
+                <button id="archived-retry-btn" type="button" class="text-btn">重试</button>
+              </div>
+              <div id="archived-loading" class="archived-loading" hidden>加载中…</div>
+              <ul id="archived-sessions-list" class="session-list archived-list" aria-label="已归档会话列表"></ul>
+              <p id="archived-empty" class="archived-empty" hidden>暂无已归档会话</p>
+              <div id="archived-more-wrap" class="list-more-wrap" hidden>
+                <button id="archived-more-btn" type="button" class="ghost-btn full-width compact-btn">加载更多</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Sidebar Panel 2: Employees -->
+      <div id="sidebar-panel-library" class="sidebar-panel" role="tabpanel" aria-labelledby="nav-tab-library" hidden>
+        <div id="library-unsupported" class="sidebar-empty" hidden>
+          <p class="empty-title">当前宿主未接入员工列表</p>
+          <p class="empty-desc">会话功能仍可正常使用。</p>
+        </div>
+
+        <div id="library-supported-shell" class="library-panel-shell" hidden>
+          <div class="library-source-bar">
+            <div class="library-source-info">
+              <span id="library-source-dot" class="status-dot" data-tone="muted" aria-hidden="true"></span>
+              <span id="library-source-label" class="library-source-label">未连接工厂目录</span>
+            </div>
+            <button id="library-choose-btn" type="button" class="icon-btn icon-btn-sm" aria-label="选择工厂目录" title="选择工厂目录" hidden>
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                <path d="M2.8 6a1.6 1.6 0 0 1 1.6-1.6h3.4l1.6 1.6h6.2a1.6 1.6 0 0 1 1.6 1.6v6.8a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" fill="none"/>
+              </svg>
+            </button>
+          </div>
+
+          <div class="library-search-wrap">
+            <label for="library-search-input" class="sr-only">搜索员工</label>
+            <input id="library-search-input" type="search" class="search-input" placeholder="搜索员工…" autocomplete="off">
+          </div>
+
+          <div class="sidebar-scroll" id="library-scroll">
+            <div id="library-error" class="inline-alert" role="alert" hidden>
+              <p id="library-error-text"></p>
+              <button id="library-retry" type="button" class="text-btn">重试</button>
+            </div>
+
+            <div id="library-loading" class="sidebar-loading" hidden>
+              <span class="spinner" aria-hidden="true"></span>
+              <span>读取员工名单…</span>
+            </div>
+
+            <ul id="library-list" class="session-list" aria-label="员工列表"></ul>
+
+            <div id="library-empty" class="sidebar-empty" hidden>
+              <p class="empty-title" id="library-empty-title">暂无员工记录</p>
+              <p class="empty-desc" id="library-empty-desc">服务离线时仍可浏览已有历史。</p>
+              <button id="library-empty-choose-btn" type="button" class="ghost-btn compact-btn empty-action-btn" hidden>选择目录</button>
+            </div>
+
+            <div id="library-more-wrap" class="list-more-wrap" hidden>
+              <button id="library-more-btn" type="button" class="ghost-btn full-width compact-btn">加载更多</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Enabled Plugin Sidebar Contributions (hidden when none) -->
+      <nav id="sidebar-plugins-nav" class="sidebar-plugins-nav" aria-label="插件快捷入口" hidden>
+        <ul id="sidebar-plugins-list" class="sidebar-plugins-list"></ul>
+      </nav>
+
+      <footer class="sidebar-footer">
+        <button id="service-toggle-btn" type="button" class="service-dock-btn" aria-expanded="false" aria-controls="service-panel" title="查看工厂服务状态、重启与手机扫码" hidden>
+          <span id="service-dock-dot" class="status-dot" data-tone="muted" aria-hidden="true"></span>
+          <span class="service-dock-label">工厂服务</span>
+          <span id="service-dock-sub" class="service-dock-sub">检查中…</span>
+          <svg class="service-dock-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+            <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+          </svg>
+        </button>
+
+        <!-- Compact Standalone Global Icon Buttons (Projects / Flows / Connectors / Plugins / Usage / Settings; hidden on legacy hosts) -->
+        <nav id="sidebar-global-nav" class="sidebar-global-nav" aria-label="全局功能" hidden>
+          <button id="nav-projects-btn" type="button" class="icon-btn sidebar-global-icon-btn" aria-label="项目工作台" title="项目工作台" data-tooltip="项目工作台" aria-current="false" hidden>
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <rect x="2.8" y="3.4" width="6.2" height="5.6" rx="1.4" stroke="currentColor" stroke-width="1.45" fill="none"/>
+              <rect x="11" y="3.4" width="6.2" height="5.6" rx="1.4" stroke="currentColor" stroke-width="1.45" fill="none"/>
+              <rect x="2.8" y="11" width="6.2" height="5.6" rx="1.4" stroke="currentColor" stroke-width="1.45" fill="none"/>
+              <rect x="11" y="11" width="6.2" height="5.6" rx="1.4" stroke="currentColor" stroke-width="1.45" fill="none"/>
+            </svg>
+          </button>
+          <button id="nav-flows-btn" type="button" class="icon-btn sidebar-global-icon-btn" aria-label="协作流程" title="协作流程" data-tooltip="协作流程" aria-current="false" hidden>
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <circle cx="4.8" cy="10" r="2.2" stroke="currentColor" stroke-width="1.5" fill="none"/>
+              <circle cx="15.2" cy="5.2" r="2.2" stroke="currentColor" stroke-width="1.5" fill="none"/>
+              <circle cx="15.2" cy="14.8" r="2.2" stroke="currentColor" stroke-width="1.5" fill="none"/>
+              <path d="M7 9.2l6-3M7 10.8l6 3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" fill="none"/>
+            </svg>
+          </button>
+          <button id="nav-connectors-btn" type="button" class="icon-btn sidebar-global-icon-btn" aria-label="连接器" title="连接器" data-tooltip="连接器" aria-current="false" hidden>
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path d="M7.6 12.4l4.8-4.8M8.8 6.4l1.5-1.5a3.1 3.1 0 1 1 4.4 4.4l-1.5 1.5M11.2 13.6l-1.5 1.5a3.1 3.1 0 1 1-4.4-4.4l1.5-1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+          <button id="nav-plugins-btn" type="button" class="icon-btn sidebar-global-icon-btn" aria-label="插件" title="插件" data-tooltip="插件" aria-current="false" hidden>
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path d="M8.5 3.4a1.6 1.6 0 1 1 3 0v1.1h2.4a1.4 1.4 0 0 1 1.4 1.4v2.4h1.1a1.6 1.6 0 1 1 0 3h-1.1v2.8a1.4 1.4 0 0 1-1.4 1.4H5.9a1.4 1.4 0 0 1-1.4-1.4V5.9a1.4 1.4 0 0 1 1.4-1.4h2.6V3.4z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+          <button id="nav-usage-btn" type="button" class="icon-btn sidebar-global-icon-btn" aria-label="用量" title="用量" data-tooltip="用量" aria-current="false" hidden>
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path d="M3.5 15.8h13M5.5 15.8v-4.8M10 15.8V6.2M14.5 15.8V9.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+            </svg>
+          </button>
+          <button id="nav-settings-btn" type="button" class="icon-btn sidebar-global-icon-btn" aria-label="设置" title="设置" data-tooltip="设置" aria-current="false" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" data-icon="settings-wrench">
+              <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer-row">
+          <button id="providers-nav-btn" type="button" class="provider-dock-btn" aria-current="false" title="管理本机 AI 客户端">
+            <span id="provider-dock-dot" class="status-dot" data-tone="muted" aria-hidden="true"></span>
+            <span class="provider-dock-copy">
+              <span class="provider-dock-title">本机 AI</span>
+              <span id="provider-dock-sub" class="provider-dock-sub">检测中…</span>
+            </span>
+          </button>
+
+          <div class="footer-icon-tools">
+            <button id="theme-toggle" type="button" class="icon-btn" aria-label="切换外观主题（当前：跟随系统）" title="外观主题：跟随系统（点击切换）">
+              <span id="theme-icon-slot" class="icon-slot" aria-hidden="true"></span>
+            </button>
+            <button id="shortcuts-btn" type="button" class="icon-btn" aria-label="键盘快捷键" title="键盘快捷键 (Ctrl+/)">
+              <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+                <rect x="2.2" y="4.5" width="15.6" height="11" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/>
+                <path d="M5.5 8h1M8.5 8h1M11.5 8h1M14.5 8h.5M5.5 10.5h1M8.5 10.5h1M11.5 10.5h1M14.5 10.5h.5M7 13h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </aside>
+
+    <!-- Right Workspace Column: Independent Browser-Style Tab Strip + Active Tab Content -->
+    <div class="workspace-main">
+      <header id="titlebar" class="titlebar" aria-label="窗口与标签栏">
+        <div class="titlebar-left">
+          <button id="titlebar-menu-btn" type="button" class="icon-btn menu-toggle-btn" data-action="toggle-sidebar" aria-label="展开或收起侧边栏" title="侧边栏 (Ctrl+B)">
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="tab-strip-shell">
+          <button id="tab-scroll-left" type="button" class="tab-scroll-btn" aria-label="向左滚动标签栏" title="向左滚动标签" hidden>
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+          <div id="tab-strip" class="tab-strip" role="tablist" aria-label="打开的标签页"></div>
+          <button id="tab-scroll-right" type="button" class="tab-scroll-btn" aria-label="向右滚动标签栏" title="向右滚动标签" hidden>
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+          <button id="tab-add-btn" type="button" class="tab-add-btn" aria-label="新建标签" aria-haspopup="menu" aria-expanded="false" aria-controls="tab-launcher-popover" title="新建标签 (Ctrl+T)">
+            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+              <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button id="tab-overview-btn" type="button" class="tab-overview-btn" aria-label="查看全部已打开标签" aria-haspopup="menu" aria-expanded="false" aria-controls="tab-picker-popover" title="全部标签 (Ctrl+Shift+A)" hidden>
+            <span id="tab-overview-count" class="tab-overview-count">1</span>
+            <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true">
+              <path d="M4 6.5L8 10.5 12 6.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </button>
+          <div id="titlebar-drag-spacer" class="tab-strip-drag-spacer" aria-hidden="true"></div>
+        </div>
+
+        <div id="win-controls" class="win-controls" hidden>
+          <button id="win-min-btn" type="button" class="win-btn" aria-label="最小化" title="最小化">
+            <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+              <path d="M2 6h8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button id="win-max-btn" type="button" class="win-btn" aria-label="最大化" title="最大化">
+            <svg id="win-max-icon" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+              <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="0.8" stroke="currentColor" stroke-width="1.2" fill="none"/>
+            </svg>
+            <svg id="win-restore-icon" viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" hidden>
+              <path d="M3.8 3.4V1.8h6.4v6.4H8.6" stroke="currentColor" stroke-width="1.2" fill="none"/>
+              <rect x="1.8" y="3.8" width="6.4" height="6.4" rx="0.6" stroke="currentColor" stroke-width="1.2" fill="none"/>
+            </svg>
+          </button>
+          <button id="win-close-btn" type="button" class="win-btn win-btn-close" aria-label="关闭窗口" title="关闭窗口">
+            <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+              <path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Lightweight '+' New-Tab Launcher Popover -->
+      <div id="tab-launcher-popover" class="tab-launcher-popover" role="menu" aria-label="新建标签选择器" hidden>
+        <div id="tab-launcher-body" class="tab-launcher-body"></div>
+      </div>
+
+      <!-- All Open Tabs Quick Picker (for many tabs / narrow windows) -->
+      <div id="tab-picker-popover" class="tab-picker-popover" role="menu" aria-label="全部已打开标签页" hidden>
+        <div class="tab-picker-head">
+          <span class="tab-picker-title">已打开的标签</span>
+          <span id="tab-picker-total" class="tab-picker-total">0</span>
+        </div>
+        <div id="tab-picker-search-wrap" class="tab-picker-search-wrap" hidden>
+          <label for="tab-picker-search" class="sr-only">筛选已打开的标签</label>
+          <input id="tab-picker-search" type="search" class="search-input" placeholder="筛选员工或会话…" autocomplete="off">
+        </div>
+        <ul id="tab-picker-list" class="tab-picker-list"></ul>
+      </div>
+
+      <main id="main-content" class="main-pane" tabindex="-1">
+        <div id="bridge-fatal" class="fatal-view" hidden>
+          <div class="fatal-card" role="alert">
+            <img src="logo.svg" alt="" width="34" height="34">
+            <h1>未连接到桌面宿主</h1>
+            <p id="bridge-fatal-text">当前页面未检测到受信任的 window.oxDesktop v1 接口，无法读取本机 AI 或会话数据。</p>
+            <p class="fatal-sub">请通过牛马工厂桌面客户端启动本界面。</p>
+          </div>
+        </div>
+
+        <!-- Tab View 1: Workbench Overview (Airy, Content-First, No Redundant Topbar) -->
+        <section id="view-workbench" class="pane-view welcome-view" aria-labelledby="welcome-heading" hidden>
+          <div class="welcome-scroll">
+            <div class="welcome-container">
+              <header class="wb-header">
+                <div class="wb-header-copy">
+                  <h1 id="welcome-heading" class="wb-title">工作台</h1>
+                  <p id="welcome-status-hint" class="wb-subtitle"></p>
+                </div>
+                <div class="wb-header-actions">
+                  <button id="welcome-new-btn" type="button" class="ghost-btn">新建对话</button>
+                  <button id="welcome-refresh-btn" type="button" class="icon-btn icon-btn-bordered" aria-label="重新检测本机 AI" title="重新检测本机 AI">
+                    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                      <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                      <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                    </svg>
+                  </button>
+                </div>
+              </header>
+
+              <!-- Primary Section: Employees -->
+              <section id="welcome-library-card" class="wb-section" aria-labelledby="wb-employees-title" hidden>
+                <div class="wb-section-head">
+                  <div class="wb-section-title-row">
+                    <h2 id="wb-employees-title" class="wb-section-title">员工</h2>
+                    <span id="welcome-library-source" class="wb-section-meta"></span>
+                  </div>
+                  <div class="wb-section-actions">
+                    <button id="welcome-library-choose" type="button" class="icon-btn icon-btn-sm" aria-label="切换工厂目录" title="切换工厂目录" hidden>
+                      <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                        <path d="M2.8 6a1.6 1.6 0 0 1 1.6-1.6h3.4l1.6 1.6h6.2a1.6 1.6 0 0 1 1.6 1.6v6.8a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" fill="none"/>
+                      </svg>
+                    </button>
+                    <button id="welcome-library-all" type="button" class="text-btn">全部</button>
+                  </div>
+                </div>
+                <ul id="welcome-library-list" class="employee-quick-grid"></ul>
+                <p id="welcome-library-empty" class="panel-empty-hint" hidden></p>
+              </section>
+
+              <!-- Secondary Section: Local AI Clients -->
+              <section class="wb-section" aria-labelledby="wb-providers-title">
+                <div class="wb-section-head">
+                  <h2 id="wb-providers-title" class="wb-section-title">本机 AI 客户端</h2>
+                  <button type="button" class="text-btn" data-action="open-providers">管理</button>
+                </div>
+                <ul id="welcome-providers-list" class="provider-mini-list"></ul>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 2: Local AI Providers View -->
+        <section id="view-providers" class="pane-view providers-view" aria-labelledby="providers-heading" hidden>
+          <header class="topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <h1 id="providers-heading" class="topbar-title">本机 AI 环境</h1>
+                <span class="topbar-meta">仅检测安装状态 · 请在官方 CLI 完成登录</span>
+              </div>
+            </div>
+            <div class="topbar-right">
+              <button id="providers-refresh-btn" type="button" class="primary-btn compact-btn">重新检测</button>
+            </div>
+          </header>
+
+          <div class="providers-scroll">
+            <div class="providers-container">
+              <div id="providers-error" class="banner banner-error" role="alert" hidden>
+                <p id="providers-error-text"></p>
+                <button id="providers-error-retry" type="button" class="ghost-btn compact-btn">重新检测</button>
+              </div>
+
+              <div id="providers-grid" class="providers-grid" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 3: Active Writable Desktop Session -->
+        <section id="view-session" class="pane-view session-view" aria-labelledby="session-title" hidden>
+          <header class="topbar session-topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <h1 id="session-title" class="topbar-title session-title">未选择对话</h1>
+                <div class="topbar-subline">
+                  <span id="session-archived-pill" class="status-chip" data-tone="muted" data-variant="inline" hidden>已归档</span>
+                  <span id="session-running-pill" class="status-chip" data-tone="info" data-variant="inline" data-busy="true" hidden>回复中</span>
+                  <span id="session-meta" class="topbar-meta"></span>
+                </div>
+              </div>
+            </div>
+            <div id="session-promote-actions" class="topbar-right" hidden>
+              <button id="session-unarchive-btn" type="button" class="ghost-btn compact-btn" hidden>还原会话</button>
+              <span id="session-promote-badge" class="badge" data-tone="neutral" hidden></span>
+              <button id="session-promote-btn" type="button" class="ghost-btn compact-btn" title="向管理员提交正式入职申请，不改变当前普通会话">申请转员工</button>
+            </div>
+          </header>
+
+          <div id="session-context-banner" class="context-banner" role="status" hidden>
+            <p id="session-context-text"></p>
+            <div id="session-context-actions" class="context-banner-actions"></div>
+          </div>
+
+          <div id="messages-viewport" class="messages-viewport" tabindex="0" aria-label="对话记录">
+            <div class="messages-inner">
+              <div id="older-turns-wrap" class="older-wrap" hidden>
+                <button id="older-turns-btn" type="button" class="ghost-btn compact-btn">加载更早消息</button>
+              </div>
+
+              <div id="turns-error" class="banner banner-error" role="alert" hidden>
+                <p id="turns-error-text"></p>
+                <button id="turns-retry-btn" type="button" class="ghost-btn compact-btn">重新加载</button>
+              </div>
+
+              <div id="turns-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取会话记录…</span>
+              </div>
+
+              <div id="turns-empty" class="chat-empty" hidden>
+                <p class="chat-empty-title" id="turns-empty-title">开始对话</p>
+              </div>
+
+              <ol id="turns-list" class="turns-list"></ol>
+            </div>
+          </div>
+
+          <div id="jump-latest-wrap" class="jump-latest-wrap" hidden>
+            <button id="jump-latest-btn" type="button" class="jump-latest-btn">跳至最新</button>
+          </div>
+
+          <footer class="composer-dock">
+            <div id="retry-bar" class="retry-bar" role="alert" hidden>
+              <div class="retry-bar-copy">
+                <strong>未确认宿主回执</strong>
+                <span id="retry-bar-text">上次发送未收到确认，可用同一请求编号安全重试，不会重复提交。</span>
+              </div>
+              <div class="retry-bar-actions">
+                <button id="retry-same-op-btn" type="button" class="primary-btn compact-btn">同编号重试</button>
+                <button id="retry-dismiss-btn" type="button" class="ghost-btn compact-btn">取消</button>
+              </div>
+            </div>
+
+            <form id="composer-form" class="composer-box" novalidate>
+              <div id="composer-attachments" class="composer-attachments" role="list" aria-label="待发送图片" hidden></div>
+              <label for="composer-input" class="sr-only">输入要发送的消息</label>
+              <textarea
+                id="composer-input"
+                class="composer-input"
+                rows="1"
+                placeholder="输入消息…"
+              ></textarea>
+              <div class="composer-footer">
+                <div class="composer-meta">
+                  <div id="session-config-wrap" class="session-config-wrap" hidden>
+                    <button
+                      id="session-config-btn"
+                      type="button"
+                      class="session-config-pill"
+                      aria-haspopup="dialog"
+                      aria-expanded="false"
+                      aria-controls="session-config-popover"
+                      title="修改此会话后续消息的模型与思考深度"
+                    >
+                      <span id="session-config-btn-label" class="session-config-pill-text">默认模型 · 默认深度</span>
+                      <span class="session-config-pill-caret" aria-hidden="true">▾</span>
+                    </button>
+                    <div
+                      id="session-config-popover"
+                      class="session-config-popover"
+                      role="dialog"
+                      aria-label="会话模型与深度"
+                      hidden
+                    >
+                      <div class="session-config-head">
+                        <span class="session-config-title">模型与思考深度</span>
+                        <button id="session-config-close-btn" type="button" class="icon-btn icon-btn-sm" aria-label="关闭会话设置" title="关闭 (Esc)">
+                          <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                          </svg>
+                        </button>
+                      </div>
+                      <div id="session-config-form" class="session-config-body">
+                        <div id="session-config-model-block" class="session-config-block">
+                          <div class="session-config-field">
+                            <div class="field-label-row">
+                              <label for="session-config-model-select" class="field-label">模型</label>
+                              <span id="session-config-model-status" class="field-counter">跟随默认</span>
+                            </div>
+                            <select id="session-config-model-select" class="select-input">
+                              <option value="">跟随默认</option>
+                            </select>
+                            <div id="session-config-custom-model-wrap" class="custom-model-wrap" hidden>
+                              <label for="session-config-custom-model-input" class="sr-only">自定义模型名称</label>
+                              <input
+                                id="session-config-custom-model-input"
+                                class="text-input"
+                                type="text"
+                                maxlength="120"
+                                autocomplete="off"
+                                placeholder="输入模型名称，如 gpt-5.4"
+                              >
+                            </div>
+                          </div>
+                          <div id="session-config-effort-field" class="session-config-field">
+                            <div class="field-label-row">
+                              <label for="session-config-effort-select" class="field-label">思考深度</label>
+                              <span id="session-config-effort-status" class="field-counter">跟随默认</span>
+                            </div>
+                            <select id="session-config-effort-select" class="select-input">
+                              <option value="">跟随默认</option>
+                            </select>
+                          </div>
+                          <p class="session-config-note">仅影响下次发送，不会自动重发。</p>
+                          <p id="session-config-error" class="field-error" role="alert" hidden></p>
+                          <div class="session-config-actions">
+                            <button id="session-config-cancel-btn" type="button" class="ghost-btn compact-btn">取消</button>
+                            <button id="session-config-save-btn" type="button" class="primary-btn compact-btn">应用</button>
+                          </div>
+                        </div>
+
+                        <div id="session-config-account-section" class="codex-transfer-section" hidden>
+                          <div class="field-label-row">
+                            <label for="session-config-account-select" class="field-label">登录账号</label>
+                            <div class="codex-transfer-inline-tools">
+                              <span id="session-config-account-status" class="field-counter">读取中…</span>
+                              <button id="session-config-account-quota-btn" type="button" class="text-btn codex-inline-quota-btn" hidden>查额度</button>
+                              <button id="session-config-account-refresh-btn" type="button" class="text-btn codex-inline-quota-btn">刷新</button>
+                            </div>
+                          </div>
+                          <div id="session-config-account-follow-row" class="codex-follow-row" hidden>
+                            <div class="codex-follow-seg" role="group" aria-label="全厂账号跟随策略">
+                              <button id="session-config-account-follow-on" type="button" class="codex-follow-seg-btn" aria-pressed="false">跟随全厂</button>
+                              <button id="session-config-account-follow-off" type="button" class="codex-follow-seg-btn" aria-pressed="false">固定当前</button>
+                            </div>
+                            <span id="session-config-account-follow-meta" class="codex-follow-meta"></span>
+                          </div>
+                          <select id="session-config-account-select" class="select-input"></select>
+                          <p id="session-config-account-quota-note" class="codex-quota-inline-note" hidden></p>
+                          <p id="session-config-account-reason" class="codex-transfer-note" data-tone="warn" hidden></p>
+                          <p id="session-config-account-transfer-note" class="codex-transfer-note" hidden>切换后将用新账号开启底层线程，带入最近公开对话；下一条消息生效，不会重发，不改全局默认，不保证复制完整历史。</p>
+                          <p id="session-config-account-notice" class="codex-transfer-note" data-tone="ok" role="status" hidden></p>
+                          <p id="session-config-account-error" class="field-error" role="alert" hidden></p>
+                          <div class="session-config-actions">
+                            <button id="session-config-account-switch-btn" type="button" class="primary-btn compact-btn" disabled>切换账号</button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <span id="composer-hint" class="composer-hint">Ctrl+Enter 发送</span>
+                </div>
+                <button id="composer-send" type="submit" class="primary-btn send-btn" disabled>发送</button>
+              </div>
+            </form>
+          </footer>
+        </section>
+
+        <!-- Tab View 4: Employee Detail (Primary: Talk to Employee; Secondary: Independent Copy) -->
+        <section id="view-library" class="pane-view library-view" aria-labelledby="library-title" hidden>
+          <header class="topbar session-topbar">
+            <div class="topbar-left">
+              <div id="library-header-avatar" class="header-avatar-slot" aria-hidden="true"></div>
+              <div class="topbar-title-group">
+                <h1 id="library-title" class="topbar-title session-title">员工</h1>
+                <div class="topbar-subline">
+                  <span id="library-status-pill" class="status-chip" data-tone="neutral">检查中</span>
+                  <div id="library-model-switch-wrap" class="employee-model-switch">
+                    <button id="library-model-pill" type="button" class="employee-model-pill" aria-haspopup="dialog" aria-expanded="false" hidden></button>
+                    <div id="library-model-switch-popover" class="employee-model-switch-popover" role="dialog" aria-label="切换员工模型" hidden>
+                      <div class="employee-model-switch-head">
+                        <span class="employee-model-switch-title">切换员工模型</span>
+                        <button id="library-model-switch-close" type="button" class="icon-btn employee-model-switch-close" aria-label="关闭切换面板" title="关闭切换面板">&times;</button>
+                      </div>
+                      <div id="library-model-switch-body" class="employee-model-switch-body"></div>
+                    </div>
+                  </div>
+                  <div id="library-account-switch-wrap" class="employee-model-switch" hidden>
+                    <button id="library-account-pill" type="button" class="employee-model-pill employee-model-pill--interactive" aria-haspopup="dialog" aria-expanded="false" aria-controls="library-account-switch-popover" title="切换该 Codex 员工后续消息的登录账号">
+                      <span id="library-account-pill-label" class="employee-model-name">账号</span>
+                      <span class="employee-model-chevron" aria-hidden="true">▾</span>
+                    </button>
+                    <div id="library-account-switch-popover" class="employee-model-switch-popover employee-account-switch-popover" role="dialog" aria-label="切换员工 Codex 账号" hidden>
+                      <div class="employee-model-switch-head">
+                        <span class="employee-model-switch-title">切换员工账号</span>
+                        <button id="library-account-switch-close" type="button" class="icon-btn employee-model-switch-close" aria-label="关闭账号切换面板" title="关闭 (Esc)">&times;</button>
+                      </div>
+                      <div class="employee-account-switch-body">
+                        <div class="field-label-row">
+                          <label for="library-account-select" class="field-label">Codex 账号</label>
+                          <div class="codex-transfer-inline-tools">
+                            <span id="library-account-status" class="field-counter">读取中…</span>
+                            <button id="library-account-quota-btn" type="button" class="text-btn codex-inline-quota-btn" hidden>查额度</button>
+                            <button id="library-account-refresh-btn" type="button" class="text-btn codex-inline-quota-btn">刷新</button>
+                          </div>
+                        </div>
+                        <div id="library-account-follow-row" class="codex-follow-row" hidden>
+                          <div class="codex-follow-seg" role="group" aria-label="全厂账号跟随策略">
+                            <button id="library-account-follow-on" type="button" class="codex-follow-seg-btn" aria-pressed="false">跟随全厂</button>
+                            <button id="library-account-follow-off" type="button" class="codex-follow-seg-btn" aria-pressed="false">固定当前</button>
+                          </div>
+                          <span id="library-account-follow-meta" class="codex-follow-meta"></span>
+                        </div>
+                        <select id="library-account-select" class="select-input"></select>
+                        <p id="library-account-quota-note" class="codex-quota-inline-note" hidden></p>
+                        <p id="library-account-reason" class="codex-transfer-note" data-tone="warn" hidden></p>
+                        <p id="library-account-transfer-note" class="codex-transfer-note" hidden>切换后将用新账号开启底层线程，带入最近公开对话；下一条消息生效，不会重发，不改全局默认，不保证复制完整历史。</p>
+                        <p id="library-account-notice" class="codex-transfer-note" data-tone="ok" role="status" hidden></p>
+                        <p id="library-account-error" class="field-error" role="alert" hidden></p>
+                        <div class="session-config-actions">
+                          <button id="library-account-cancel-btn" type="button" class="ghost-btn compact-btn">取消</button>
+                          <button id="library-account-switch-btn" type="button" class="primary-btn compact-btn" disabled>切换账号</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <span id="library-meta" class="topbar-meta"></span>
+                </div>
+              </div>
+            </div>
+            <div class="topbar-right">
+              <button id="library-refresh-btn" type="button" class="icon-btn" aria-label="刷新状态与记录" title="刷新状态与记录">
+                <svg class="refresh-svg" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+              <button id="library-branch-btn" type="button" class="ghost-btn compact-btn" title="带最近一段公开历史发起独立提问，不影响员工本人">独立提问</button>
+            </div>
+          </header>
+
+          <div id="library-context-banner" class="context-banner" data-tone="info" role="status" hidden>
+            <p id="library-context-text"></p>
+          </div>
+
+          <div id="library-assigned-bar" class="library-assigned-bar" hidden>
+            <div id="library-assigned-strip" class="library-assigned-strip" role="region" aria-label="员工间派活"></div>
+            <section id="library-assigned-drawer" class="library-assigned-drawer" aria-label="派活公开进度与结果" hidden>
+              <div class="library-assigned-drawer-head">
+                <div class="library-assigned-drawer-title-row">
+                  <span id="library-assigned-drawer-title" class="library-assigned-drawer-title">工厂派活</span>
+                  <span id="library-assigned-drawer-status" class="ws-badge ws-badge-xs" data-tone="info">进行中</span>
+                  <span id="library-assigned-drawer-project" class="library-assigned-drawer-meta" hidden></span>
+                  <span id="library-assigned-drawer-time" class="library-assigned-drawer-meta" hidden></span>
+                </div>
+                <div class="library-assigned-drawer-actions">
+                  <button id="library-assigned-drawer-refresh" type="button" class="icon-btn icon-btn-sm" aria-label="刷新派活进度" title="刷新派活进度">
+                    <svg class="refresh-svg" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                      <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                      <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                    </svg>
+                  </button>
+                  <button id="library-assigned-drawer-close" type="button" class="icon-btn icon-btn-sm" aria-label="收起派活面板" title="收起 (Esc)">
+                    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                      <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div id="library-assigned-drawer-body" class="library-assigned-drawer-body"></div>
+              <div class="library-assigned-drawer-foot">
+                <span>仅展示该派活的公开输出与结果 · 不含思考过程与站内信</span>
+              </div>
+            </section>
+          </div>
+
+          <div id="library-viewport" class="messages-viewport" tabindex="0" aria-label="员工历史记录">
+            <div class="messages-inner">
+              <div id="library-older-wrap" class="older-wrap" hidden>
+                <button id="library-older-btn" type="button" class="ghost-btn compact-btn">加载更早记录</button>
+              </div>
+
+              <div id="library-detail-error" class="banner banner-error" role="alert" hidden>
+                <p id="library-detail-error-text"></p>
+                <button id="library-detail-retry" type="button" class="ghost-btn compact-btn">重新加载</button>
+              </div>
+
+              <div id="library-detail-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取员工记录…</span>
+              </div>
+
+              <div id="library-detail-empty" class="chat-empty" hidden>
+                <p class="chat-empty-title">暂无历史记录</p>
+              </div>
+
+              <ol id="library-messages-list" class="turns-list"></ol>
+
+              <!-- Honest Delivery / Receipt Cards (Never Fake Employee Replies) -->
+              <section id="library-receipts-wrap" class="receipts-panel" aria-label="我的消息状态" hidden>
+                <ul id="library-receipts-list" class="receipts-list"></ul>
+              </section>
+            </div>
+          </div>
+
+          <!-- Primary Action: Talk Directly to Employee -->
+          <footer id="library-composer-dock" class="composer-dock" hidden>
+            <form id="library-talk-form" class="composer-box" novalidate>
+              <div id="library-attachments" class="composer-attachments" role="list" aria-label="待发送图片" hidden></div>
+              <label for="library-talk-input" class="sr-only">消息</label>
+              <textarea
+                id="library-talk-input"
+                class="composer-input"
+                rows="1"
+                placeholder="发消息…"
+              ></textarea>
+              <div class="composer-footer">
+                <div class="composer-meta">
+                  <div id="library-mode-group" class="mode-segmented" role="radiogroup" aria-label="消息投递方式">
+                    <button
+                      id="library-mode-queue"
+                      type="button"
+                      role="radio"
+                      class="mode-seg-btn"
+                      data-talk-mode="queue"
+                      aria-checked="true"
+                      tabindex="0"
+                      title="排在员工当前任务之后发送"
+                    >排队</button>
+                    <button
+                      id="library-mode-steer"
+                      type="button"
+                      role="radio"
+                      class="mode-seg-btn"
+                      data-talk-mode="steer"
+                      aria-checked="false"
+                      tabindex="-1"
+                      title="向员工当前进行中的任务插话"
+                    >插话</button>
+                  </div>
+                  <span id="library-talk-hint" class="composer-hint">Ctrl+Enter 发送</span>
+                </div>
+                <button id="library-talk-send" type="submit" class="primary-btn send-btn" disabled>发送</button>
+              </div>
+            </form>
+          </footer>
+
+          <!-- Graceful Degradation Footer when host lacks library.talk -->
+          <footer id="library-readonly-footer" class="readonly-footer" hidden>
+            <span class="readonly-footer-note">当前仅支持只读浏览，发送新消息可发起独立提问。</span>
+            <button id="library-branch-footer-btn" type="button" class="ghost-btn compact-btn">独立提问</button>
+          </footer>
+        </section>
+
+        <!-- Tab View 5: Host-Isolated Browser View (No iframe/webview; reserves stage div for host bounds) -->
+        <section id="view-browser" class="pane-view browser-view" aria-label="浏览器标签" hidden>
+          <header class="browser-toolbar">
+            <div class="browser-nav-btns">
+              <button id="browser-back-btn" type="button" class="icon-btn icon-btn-sm" aria-label="后退" title="后退" disabled>
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M12.5 5l-5 5 5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+              <button id="browser-forward-btn" type="button" class="icon-btn icon-btn-sm" aria-label="前进" title="前进" disabled>
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M7.5 5l5 5-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+              <button id="browser-reload-btn" type="button" class="icon-btn icon-btn-sm" aria-label="刷新网页" title="刷新">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+            </div>
+            <form id="browser-url-form" class="browser-url-form" novalidate>
+              <label for="browser-url-input" class="sr-only">网页或本地路径</label>
+              <input id="browser-url-input" type="text" class="browser-url-input" placeholder="输入网址、localhost:端口 或本地路径" autocomplete="off" spellcheck="false">
+              <button id="browser-go-btn" type="submit" class="ghost-btn compact-btn">前往</button>
+            </form>
+            <button id="browser-mirror-btn" type="button" class="ghost-btn compact-btn browser-agent-btn" data-granted="true" title="手机正在远程控制当前标签页，点击立即断开并恢复视口" hidden>
+              <span class="browser-agent-dot" aria-hidden="true"></span>
+              <span id="browser-mirror-btn-label">手机控制中 · 断开</span>
+            </button>
+            <span id="browser-agent-status" class="browser-agent-btn" data-granted="true" role="status" hidden>
+              <span class="browser-agent-dot" aria-hidden="true"></span>
+              员工操作中
+            </span>
+            <button id="browser-agent-btn" type="button" class="ghost-btn compact-btn" title="收回此标签的员工操作" hidden>收回</button>
+          </header>
+
+          <div id="browser-error" class="context-banner" data-tone="error" role="alert" hidden>
+            <p id="browser-error-text"></p>
+          </div>
+
+          <div id="browser-agent-notice" class="browser-agent-notice" role="status" hidden>
+            <span id="browser-agent-notice-text"></span>
+            <button id="browser-agent-notice-dismiss" type="button" class="icon-btn icon-btn-sm" aria-label="关闭提示" title="关闭提示">×</button>
+          </div>
+
+          <div id="browser-stage" class="browser-stage" aria-label="隔离网页显示区">
+            <div id="browser-stage-empty" class="browser-stage-empty">
+              <p class="chat-empty-title">在上方输入网址打开页面</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 6: Read-Only Local Files Explorer -->
+        <section id="view-files" class="pane-view files-view" aria-labelledby="files-heading" hidden>
+          <header class="topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <h1 id="files-heading" class="topbar-title">文件</h1>
+                <div class="topbar-subline">
+                  <span id="files-root-label" class="topbar-meta">未选择目录</span>
+                  <span id="files-path-label" class="files-path-chip" hidden></span>
+                  <span id="files-truncated-badge" class="badge" data-tone="warn" hidden>列表已截断</span>
+                </div>
+              </div>
+            </div>
+            <div class="topbar-right">
+              <button id="files-open-folder-btn" type="button" class="ghost-btn compact-btn files-loc-btn" hidden>
+                <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                  <path d="M2.8 6a1.6 1.6 0 0 1 1.6-1.6h3.4l1.6 1.6h6.2a1.6 1.6 0 0 1 1.6 1.6v6.8a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/>
+                </svg>
+                <span>在文件夹打开</span>
+              </button>
+              <button id="files-open-terminal-btn" type="button" class="ghost-btn compact-btn files-loc-btn" hidden>
+                <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                  <rect x="2.6" y="4" width="14.8" height="12" rx="1.8" stroke="currentColor" stroke-width="1.45" fill="none"/>
+                  <path d="M5.8 8.2l2.6 2-2.6 2M10.2 12.2h3.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+                <span>在终端打开</span>
+              </button>
+              <button id="files-up-btn" type="button" class="ghost-btn compact-btn" disabled>返回上级</button>
+              <button id="files-pick-btn" type="button" class="primary-btn compact-btn">选择目录</button>
+            </div>
+          </header>
+
+          <nav id="files-breadcrumbs" class="files-breadcrumbs" aria-label="目录路径导航" hidden></nav>
+
+          <div id="files-error" class="context-banner" data-tone="error" role="alert" hidden>
+            <p id="files-error-text"></p>
+          </div>
+
+          <!-- Default "This PC" Drive View (shown when host supports files.computer and no root is entered) -->
+          <div id="files-computer-view" class="files-computer-view" aria-label="此电脑" hidden>
+            <div class="files-computer-container">
+              <div class="files-computer-head">
+                <div class="files-computer-head-copy">
+                  <h2 class="files-computer-title">此电脑</h2>
+                  <span id="files-computer-sub" class="files-computer-sub">本机磁盘只读浏览</span>
+                </div>
+                <button id="files-computer-refresh-btn" type="button" class="icon-btn" aria-label="刷新本机磁盘列表" title="刷新">
+                  <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                    <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                    <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                  </svg>
+                </button>
+              </div>
+
+              <div id="files-computer-error" class="banner banner-error" role="alert" hidden>
+                <p id="files-computer-error-text"></p>
+              </div>
+
+              <div id="files-computer-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>正在读取本机磁盘…</span>
+              </div>
+
+              <div id="files-computer-auth" class="files-computer-auth-card" hidden>
+                <div class="files-computer-auth-head">
+                  <span class="files-computer-auth-icon" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" width="20" height="20">
+                      <rect x="2.6" y="4.5" width="14.8" height="11" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/>
+                      <path d="M2.6 11.8h14.8M13.5 13.7h1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                    </svg>
+                  </span>
+                  <div class="files-computer-auth-copy">
+                    <div class="files-computer-auth-title-row">
+                      <h3 class="files-computer-auth-title">需要本机磁盘只读许可</h3>
+                      <span id="files-computer-auth-badge" class="badge" data-tone="muted">待授权</span>
+                    </div>
+                    <p id="files-computer-auth-desc" class="files-computer-auth-desc">仅限本窗口操作员只读浏览固定盘符，不开放写入或执行；也可以不开启整机权限，直接手动选择单个文件夹。</p>
+                  </div>
+                </div>
+                <div class="files-computer-auth-actions">
+                  <button id="files-computer-allow-btn" type="button" class="primary-btn compact-btn">允许访问本机磁盘</button>
+                  <button id="files-computer-pick-btn" type="button" class="ghost-btn compact-btn">选择指定文件夹</button>
+                </div>
+              </div>
+
+              <div id="files-drives-grid" class="files-drives-grid" role="list" aria-label="本机磁盘列表" hidden></div>
+
+              <div id="files-drives-empty" class="chat-empty" hidden>
+                <p class="chat-empty-title">未检测到可浏览的本机磁盘</p>
+                <p class="empty-desc">你可以点击上方「选择目录」手动打开指定文件夹。</p>
+              </div>
+            </div>
+          </div>
+
+          <div id="files-split-body" class="files-body">
+            <div class="files-list-pane">
+              <div id="files-filter-wrap" class="files-filter-wrap" hidden>
+                <label for="files-filter-input" class="sr-only">筛选当前目录</label>
+                <input id="files-filter-input" type="search" class="search-input" placeholder="筛选当前目录…" autocomplete="off">
+              </div>
+              <div id="files-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取目录…</span>
+              </div>
+              <div id="files-empty" class="chat-empty" hidden>
+                <p id="files-empty-title" class="chat-empty-title">选择目录以只读浏览文件</p>
+              </div>
+              <ul id="files-entries-list" class="files-entries-list" aria-label="目录文件列表" tabindex="0"></ul>
+            </div>
+
+            <div class="files-preview-pane">
+              <div id="files-preview-head" class="files-preview-head" hidden>
+                <div class="files-preview-head-left">
+                  <span id="files-preview-name" class="files-preview-name"></span>
+                  <span id="files-preview-line-badge" class="badge" data-tone="info" hidden></span>
+                  <span id="files-preview-truncated" class="badge" data-tone="warn" hidden>已截断</span>
+                </div>
+                <div class="files-preview-head-actions">
+                  <span id="files-img-meta-chip" class="files-img-meta-chip" hidden></span>
+                  <button id="files-img-zoom-btn" type="button" class="ghost-btn compact-btn" hidden>原寸 1:1</button>
+                  <button id="files-open-system-btn" type="button" class="ghost-btn compact-btn" hidden>系统打开</button>
+                </div>
+              </div>
+              <div id="files-text-pager" class="files-text-pager" role="region" aria-label="文本分页控制" hidden>
+                <span id="files-page-info" class="files-page-info"></span>
+                <div class="files-page-actions">
+                  <button id="files-page-prev-btn" type="button" class="ghost-btn compact-btn" disabled>上一页</button>
+                  <button id="files-page-next-btn" type="button" class="ghost-btn compact-btn" disabled>下一页</button>
+                  <button id="files-page-all-btn" type="button" class="ghost-btn compact-btn" hidden>读完全文</button>
+                  <button id="files-page-first-btn" type="button" class="ghost-btn compact-btn" hidden>回到第 1 页</button>
+                </div>
+              </div>
+              <div id="files-page-error" class="inline-alert files-page-error" role="alert" hidden>
+                <p id="files-page-error-text"></p>
+                <button id="files-page-reload-btn" type="button" class="text-btn">从头重新读取</button>
+              </div>
+              <div id="files-preview-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取文件…</span>
+              </div>
+              <div id="files-preview-error" class="banner banner-error" role="alert" hidden>
+                <p id="files-preview-error-text"></p>
+              </div>
+              <div id="files-preview-empty" class="chat-empty">
+                <p class="chat-empty-title">选择文件查看只读预览</p>
+              </div>
+              <pre id="files-preview-text" class="files-preview-text" hidden></pre>
+              <div id="files-preview-md" class="files-preview-md message-markdown md-body" hidden></div>
+              <div id="files-preview-img-wrap" class="files-preview-img-wrap" data-zoom="fit" hidden>
+                <img id="files-preview-img" class="files-preview-img" alt="">
+              </div>
+              <div id="files-tiled-wrap" class="files-tiled-wrap" hidden>
+                <div class="files-tiled-bar">
+                  <span id="files-tiled-pos" class="files-tiled-pos"></span>
+                  <button id="files-tiled-reset-btn" type="button" class="ghost-btn compact-btn">回到左上角</button>
+                </div>
+                <div
+                  id="files-tiled-viewport"
+                  class="files-tiled-viewport"
+                  tabindex="0"
+                  data-dragging="false"
+                  aria-label="原寸 1:1 分块画布，支持横纵拖动与滚动"
+                >
+                  <div id="files-tiled-canvas" class="files-tiled-canvas"></div>
+                </div>
+              </div>
+              <div id="files-pdf-stage" class="files-pdf-stage" role="region" aria-label="PDF 阅读区" hidden></div>
+              <div id="files-preview-unsupported" class="files-preview-unsupported" hidden>
+                <p id="files-preview-unsupported-title" class="empty-title"></p>
+                <p id="files-preview-unsupported-meta" class="empty-desc"></p>
+                <button id="files-preview-unsupported-open" type="button" class="primary-btn compact-btn" hidden>系统打开</button>
+              </div>
+
+              <!-- Generic Host-Controlled Floating File Assistant (Shown ONLY for enabled plugin fileActions + text contextId) -->
+              <div id="files-assistant-dock" class="files-assistant-dock" hidden>
+                <section id="files-assistant-panel" class="files-assistant-panel" aria-label="文件助手" hidden>
+                  <header class="files-assistant-head">
+                    <div class="files-assistant-title-wrap">
+                      <span class="files-assistant-title">文件助手</span>
+                      <span id="files-assistant-file-chip" class="files-assistant-file-chip"></span>
+                    </div>
+                    <button id="files-assistant-close-btn" type="button" class="icon-btn icon-btn-sm" aria-label="关闭文件助手" title="关闭">
+                      <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                        <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                  </header>
+                  <div id="files-assistant-actions" class="files-assistant-actions"></div>
+                  <div id="files-assistant-result" class="files-assistant-result" hidden>
+                    <div class="files-assistant-status-row">
+                      <div class="files-assistant-status-left">
+                        <span id="files-assistant-run-title" class="files-assistant-run-title"></span>
+                        <span id="files-assistant-model-chip" class="meta-chip" hidden></span>
+                      </div>
+                      <div class="files-assistant-status-right">
+                        <span id="files-assistant-state-badge" class="badge" data-tone="info">处理中…</span>
+                        <button id="files-assistant-cancel-btn" type="button" class="text-btn" hidden>取消</button>
+                      </div>
+                    </div>
+                    <div id="files-assistant-truncated" class="inline-alert" role="status" hidden>
+                      <p>文件超过 12,000 字符，已仅截取开头部分进行处理（源文件未修改）。</p>
+                    </div>
+                    <div id="files-assistant-error" class="inline-alert" role="alert" hidden>
+                      <p id="files-assistant-error-text"></p>
+                    </div>
+                    <div id="files-assistant-loading" class="loading-row" hidden>
+                      <span class="spinner" aria-hidden="true"></span>
+                      <span>正在生成结果…</span>
+                    </div>
+                    <div id="files-assistant-answer" class="files-assistant-answer message-markdown md-body" hidden></div>
+                    <div id="files-assistant-result-foot" class="files-assistant-result-foot" hidden>
+                      <button id="files-assistant-open-session-btn" type="button" class="ghost-btn compact-btn" hidden>在会话中打开</button>
+                      <button id="files-assistant-copy-btn" type="button" class="ghost-btn compact-btn" hidden>复制结果</button>
+                      <button id="files-assistant-retry-btn" type="button" class="primary-btn compact-btn" hidden>重试</button>
+                    </div>
+                  </div>
+                </section>
+                <button
+                  id="files-assistant-fab"
+                  type="button"
+                  class="files-assistant-fab"
+                  aria-label="文件助手"
+                  title="文件助手"
+                  aria-expanded="false"
+                  aria-controls="files-assistant-panel"
+                  data-busy="false"
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>
+                    <path d="M18.5 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z" fill="currentColor"/>
+                  </svg>
+                  <span id="files-assistant-fab-dot" class="files-assistant-fab-dot" aria-hidden="true" hidden></span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 7: Local Plugin Manager (Enable / Disable / Inspect; No Marketplace) -->
+        <section id="view-plugins" class="pane-view plugins-view" aria-labelledby="plugins-heading" hidden>
+          <header class="topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <h1 id="plugins-heading" class="topbar-title">插件</h1>
+                <span id="plugins-summary" class="topbar-meta">本地受控扩展</span>
+              </div>
+            </div>
+            <div class="topbar-right">
+              <button id="plugins-refresh-btn" type="button" class="icon-btn" aria-label="刷新插件列表" title="刷新插件列表">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="providers-scroll">
+            <div class="providers-container">
+              <div id="plugins-error" class="banner banner-error" role="alert" hidden>
+                <p id="plugins-error-text"></p>
+              </div>
+              <div id="plugins-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取插件…</span>
+              </div>
+              <div id="plugins-empty" class="chat-empty" hidden>
+                <p class="chat-empty-title">暂无已安装插件</p>
+              </div>
+              <div id="plugins-list" class="providers-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 8: Controlled Plugin Contributed Page (Markdown Card or Isolated Web View) -->
+        <section id="view-plugin-page" class="pane-view plugin-page-view" aria-labelledby="plugin-page-title" hidden>
+          <header class="topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <h1 id="plugin-page-title" class="topbar-title">插件页</h1>
+                <span id="plugin-page-meta" class="topbar-meta"></span>
+              </div>
+            </div>
+            <div class="topbar-right">
+              <div id="plugin-page-web-controls" class="plugin-web-controls" hidden>
+                <span id="plugin-page-web-origin" class="plugin-web-origin-pill" hidden></span>
+                <div id="plugin-page-header-actions" class="plugin-header-actions" hidden></div>
+                <button id="plugin-web-back-btn" type="button" class="icon-btn icon-btn-sm" aria-label="后退" title="后退" disabled>
+                  <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                    <path d="M12.5 5l-5 5 5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                  </svg>
+                </button>
+                <button id="plugin-web-forward-btn" type="button" class="icon-btn icon-btn-sm" aria-label="前进" title="前进" disabled>
+                  <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                    <path d="M7.5 5l5 5-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                  </svg>
+                </button>
+                <button id="plugin-web-reload-btn" type="button" class="icon-btn icon-btn-sm" aria-label="刷新插件网页" title="刷新插件网页">
+                  <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                    <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                    <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                  </svg>
+                </button>
+              </div>
+              <button id="plugin-page-manage-btn" type="button" class="ghost-btn compact-btn">插件管理</button>
+            </div>
+          </header>
+
+          <div id="plugin-page-disabled" class="context-banner" data-tone="warn" role="status" hidden>
+            <p id="plugin-page-disabled-text"></p>
+          </div>
+
+          <div id="plugin-page-web-error" class="plugin-web-error-wrap" hidden>
+            <div class="banner banner-error" role="alert">
+              <p id="plugin-page-web-error-text"></p>
+              <button id="plugin-page-web-retry-btn" type="button" class="ghost-btn compact-btn">重试</button>
+            </div>
+          </div>
+
+          <div id="plugin-page-web-stage" class="plugin-web-stage" hidden></div>
+
+          <div id="plugin-page-scroll" class="providers-scroll">
+            <div class="providers-container">
+              <div id="plugin-page-card" class="plugin-page-card">
+                <div id="plugin-page-text" class="plugin-page-text message-markdown md-body" hidden></div>
+                <div id="plugin-page-actions" class="plugin-page-actions" hidden></div>
+              </div>
+              <div id="plugin-page-result-wrap" class="plugin-result-card" hidden>
+                <div class="plugin-result-head">
+                  <span id="plugin-page-result-label" class="plugin-result-label">执行结果</span>
+                </div>
+                <pre id="plugin-page-result-pre" class="plugin-result-pre"></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 9: Settings (Link Opening Preferences + Default Models) -->
+        <section id="view-settings" class="pane-view settings-view" aria-labelledby="settings-heading" hidden>
+          <header class="topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <h1 id="settings-heading" class="topbar-title">设置</h1>
+                <span class="topbar-meta">链接打开方式与默认模型偏好</span>
+              </div>
+            </div>
+            <div class="topbar-right">
+              <button id="settings-refresh-btn" type="button" class="icon-btn" aria-label="刷新设置" title="刷新设置">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="providers-scroll">
+            <div class="providers-container settings-stack">
+              <section id="settings-codex-profiles-section" class="settings-card" aria-labelledby="settings-codex-profiles-title" hidden>
+                <div class="settings-card-head">
+                  <h2 id="settings-codex-profiles-title" class="provider-card-name">Codex 多账号</h2>
+                  <div class="codex-profiles-head-actions">
+                    <button id="settings-codex-add-btn" type="button" class="primary-btn compact-btn" hidden>添加账号</button>
+                    <button id="settings-codex-profiles-refresh" type="button" class="ghost-btn compact-btn">刷新账号</button>
+                  </div>
+                </div>
+                <p id="settings-codex-profiles-hint" class="topbar-meta">默认账号仅用于新建 Codex 会话，修改默认不会自动改动已有会话；新增或登录请在本机 CLI 完成。</p>
+                <div id="settings-codex-add-panel" class="codex-add-panel" hidden>
+                  <div class="codex-add-row">
+                    <label for="settings-codex-add-label" class="sr-only">新账号名称</label>
+                    <input
+                      id="settings-codex-add-label"
+                      class="text-input codex-add-input"
+                      type="text"
+                      maxlength="40"
+                      autocomplete="off"
+                      placeholder="输入新账号名称，如 工作号"
+                    >
+                    <button id="settings-codex-add-submit" type="button" class="primary-btn compact-btn">打开官方登录</button>
+                    <button id="settings-codex-add-cancel" type="button" class="ghost-btn compact-btn">取消</button>
+                  </div>
+                  <p class="codex-add-note">将打开本机系统浏览器完成官方登录；不输入密码，不展示或转发验证码与链接，登录期间可自由切页。</p>
+                </div>
+                <div id="settings-codex-login-status" class="codex-login-status" role="status" hidden>
+                  <span id="settings-codex-login-spinner" class="spinner" aria-hidden="true" hidden></span>
+                  <span id="settings-codex-login-status-text"></span>
+                </div>
+                <div id="settings-codex-profiles-error" class="inline-alert" role="alert" hidden>
+                  <p id="settings-codex-profiles-error-text"></p>
+                  <button id="settings-codex-profiles-retry" type="button" class="text-btn" hidden>重试</button>
+                </div>
+                <div id="settings-codex-factory-panel" class="codex-factory-panel" hidden>
+                  <div class="codex-factory-head">
+                    <div class="codex-factory-title-group">
+                      <span class="settings-opening-label">全厂切换</span>
+                      <span id="settings-codex-factory-current" class="ws-badge ws-badge-xs" data-tone="muted">未指定</span>
+                      <span id="settings-codex-factory-badge" class="ws-badge ws-badge-xs" hidden></span>
+                    </div>
+                    <button id="settings-codex-factory-refresh" type="button" class="text-btn codex-inline-quota-btn">刷新</button>
+                  </div>
+                  <div class="codex-factory-action-row">
+                    <label for="settings-codex-factory-select" class="sr-only">选择全厂目标 Codex 账号</label>
+                    <select id="settings-codex-factory-select" class="select-input codex-profile-select"></select>
+                    <button id="settings-codex-factory-trigger-btn" type="button" class="primary-btn compact-btn" disabled>切换全厂</button>
+                  </div>
+                  <div id="settings-codex-factory-confirm" class="codex-factory-confirm" role="region" aria-label="确认切换全厂账号" hidden>
+                    <p id="settings-codex-factory-confirm-text" class="codex-factory-confirm-text"></p>
+                    <div class="codex-factory-confirm-actions">
+                      <button id="settings-codex-factory-confirm-btn" type="button" class="primary-btn compact-btn">确认切换</button>
+                      <button id="settings-codex-factory-cancel-btn" type="button" class="ghost-btn compact-btn">取消</button>
+                    </div>
+                  </div>
+                  <div id="settings-codex-factory-stats" class="codex-factory-stats" hidden></div>
+                  <p id="settings-codex-factory-notice" class="codex-transfer-note" data-tone="ok" role="status" hidden></p>
+                  <p id="settings-codex-factory-error" class="field-error" role="alert" hidden></p>
+                  <div id="settings-codex-factory-errors-box" class="codex-factory-errors-box" hidden>
+                    <div class="codex-factory-errors-head">
+                      <span id="settings-codex-factory-errors-title" class="codex-factory-errors-title">切换失败项</span>
+                      <button id="settings-codex-factory-retry-btn" type="button" class="ghost-btn compact-btn">重试</button>
+                    </div>
+                    <ul id="settings-codex-factory-errors-list" class="codex-factory-errors-list"></ul>
+                  </div>
+                </div>
+                <div id="settings-codex-default-row" class="settings-opening-row" hidden>
+                  <div class="settings-opening-copy">
+                    <label id="settings-codex-default-label" for="settings-codex-default-select" class="settings-opening-label">默认 Codex 账号</label>
+                    <span id="settings-codex-default-hint" class="settings-opening-desc">新建 Codex 会话选择“跟随默认”时生效</span>
+                  </div>
+                  <select id="settings-codex-default-select" class="select-input codex-profile-select"></select>
+                </div>
+                <div id="settings-codex-profiles-list" class="settings-opening-list"></div>
+              </section>
+              <section id="settings-account-quota" class="settings-card" aria-labelledby="account-quota-title" hidden>
+                <div class="settings-card-head">
+                  <h2 id="account-quota-title" class="provider-card-name">后端账号额度</h2>
+                  <button id="account-quota-refresh" type="button" class="ghost-btn compact-btn">查询额度</button>
+                </div>
+                <p id="account-quota-status" class="topbar-meta" role="status">只读查询，不消耗模型请求。</p>
+                <div id="account-quota-list" class="settings-opening-list"></div>
+              </section>
+              <section id="settings-file-access-section" class="settings-card" aria-labelledby="settings-file-access-title" hidden>
+                <div class="settings-card-head">
+                  <h2 id="settings-file-access-title" class="provider-card-name">本机文件只读访问</h2>
+                  <span id="settings-file-access-badge" class="badge" data-tone="muted" data-mode="ask">待授权</span>
+                </div>
+                <div id="settings-file-access-error" class="inline-alert" role="alert" hidden>
+                  <p id="settings-file-access-error-text"></p>
+                </div>
+                <div class="settings-opening-list">
+                  <div class="settings-opening-row">
+                    <div class="settings-opening-copy">
+                      <span class="settings-opening-label">固定盘符与磁盘根目录只读浏览</span>
+                      <span class="settings-opening-desc">仅限本窗口操作员使用，不开放写入或执行，也不会授权给智能体、插件或网页。</span>
+                    </div>
+                    <div class="settings-file-access-actions">
+                      <button id="settings-file-access-allow-btn" type="button" class="primary-btn compact-btn">允许</button>
+                      <button id="settings-file-access-revoke-btn" type="button" class="ghost-btn compact-btn" hidden>撤销</button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-opening-section" class="settings-card" aria-labelledby="settings-opening-title" hidden>
+                <div class="settings-card-head">
+                  <h2 id="settings-opening-title" class="provider-card-name">链接打开方式</h2>
+                  <span class="topbar-meta">默认在应用内标签打开</span>
+                </div>
+                <div id="settings-opening-error" class="inline-alert" role="alert" hidden>
+                  <p id="settings-opening-error-text"></p>
+                </div>
+                <div class="settings-opening-list">
+                  <div class="settings-opening-row">
+                    <div class="settings-opening-copy">
+                      <span class="settings-opening-label">网页链接</span>
+                      <span class="settings-opening-desc">公开 HTTPS 网页在内置浏览器或系统浏览器打开</span>
+                    </div>
+                    <div id="settings-opening-web-group" class="mode-segmented" role="radiogroup" aria-label="网页链接打开方式">
+                      <button id="settings-opening-web-tab" type="button" role="radio" class="mode-seg-btn" data-opening-kind="web" data-opening-dest="tab" aria-checked="true">应用内</button>
+                      <button id="settings-opening-web-system" type="button" role="radio" class="mode-seg-btn" data-opening-kind="web" data-opening-dest="system" aria-checked="false">系统</button>
+                    </div>
+                  </div>
+                  <div class="settings-opening-row">
+                    <div class="settings-opening-copy">
+                      <span class="settings-opening-label">文件链接</span>
+                      <span class="settings-opening-desc">本地文件与目录在文件标签或系统默认应用打开</span>
+                    </div>
+                    <div id="settings-opening-files-group" class="mode-segmented" role="radiogroup" aria-label="文件链接打开方式">
+                      <button id="settings-opening-files-tab" type="button" role="radio" class="mode-seg-btn" data-opening-kind="files" data-opening-dest="tab" aria-checked="true">应用内</button>
+                      <button id="settings-opening-files-system" type="button" role="radio" class="mode-seg-btn" data-opening-kind="files" data-opening-dest="system" aria-checked="false">系统</button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section id="settings-approvals-section" class="settings-card" aria-labelledby="settings-approvals-title" hidden>
+                <div class="settings-card-head">
+                  <h2 id="settings-approvals-title" class="provider-card-name">已记住的自动通过</h2>
+                  <button id="settings-approvals-clear-btn" type="button" class="ghost-btn compact-btn">全部重置</button>
+                </div>
+                <div id="settings-approvals-list" class="settings-opening-list"></div>
+              </section>
+
+              <div id="settings-error" class="banner banner-error" role="alert" hidden>
+                <p id="settings-error-text"></p>
+              </div>
+              <div id="settings-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取默认模型设置…</span>
+              </div>
+              <div id="settings-models-grid" class="settings-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 10: Usage Statistics (Factory + Desktop; Honest '—' When Offline/Unmeasured) -->
+        <section id="view-usage" class="pane-view usage-view" aria-labelledby="usage-heading" hidden>
+          <header class="topbar usage-topbar">
+            <div class="topbar-left">
+              <div class="topbar-title-group">
+                <div class="usage-title-row">
+                  <h1 id="usage-heading" class="topbar-title">用量</h1>
+                  <span class="usage-unit-pill">单位：Tokens</span>
+                  <div id="usage-loading" class="usage-inline-loading" role="status" aria-live="polite" hidden>
+                    <span class="spinner" aria-hidden="true"></span>
+                    <span id="usage-loading-text">同步中…</span>
+                  </div>
+                </div>
+                <span id="usage-summary-meta" class="topbar-meta">按需拉取 · 未计量显示 —</span>
+              </div>
+            </div>
+            <div class="topbar-right usage-toolbar-controls">
+              <div id="usage-days-group" class="mode-segmented usage-seg-group" role="radiogroup" aria-label="趋势统计周期">
+                <button type="button" role="radio" class="mode-seg-btn" data-usage-days="7" aria-checked="true">近 7 日</button>
+                <button type="button" role="radio" class="mode-seg-btn" data-usage-days="14" aria-checked="false">近 14 日</button>
+                <button type="button" role="radio" class="mode-seg-btn" data-usage-days="30" aria-checked="false">近 30 日</button>
+              </div>
+              <label for="usage-date-input" class="sr-only">选择统计日期</label>
+              <input id="usage-date-input" type="date" class="usage-date-input" aria-label="选择统计日期">
+              <button id="usage-refresh-btn" type="button" class="icon-btn" aria-label="刷新用量统计" title="刷新用量统计">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="providers-scroll usage-scroll">
+            <div class="providers-container usage-container">
+              <div id="usage-error" class="banner banner-error" role="alert" hidden>
+                <p id="usage-error-text"></p>
+                <button id="usage-retry-btn" type="button" class="ghost-btn compact-btn">重试</button>
+              </div>
+              <div id="usage-content" class="usage-sections"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 11: Collaboration Flows (Full-Bleed Studio Canvas + Illuminated Live Run) -->
+        <section id="view-flows" class="pane-view flows-view" aria-label="协作流程" hidden>
+          <header class="flows-topbar">
+            <div class="flows-topbar-group">
+              <button id="flows-picker-btn" type="button" class="flows-picker-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="flows-popover">
+                <span id="flows-state-dot" class="flows-state-dot" data-dirty="false" aria-hidden="true"></span>
+                <span id="flows-topbar-title" class="flows-topbar-title">协作流程</span>
+                <span class="flows-picker-caret" aria-hidden="true">▾</span>
+              </button>
+              <span id="flows-state-pill" class="flows-state-pill" data-dirty="false">草稿</span>
+            </div>
+
+            <div class="flows-mode-pill" role="tablist" aria-label="协作流程视图切换">
+              <button id="flows-mode-edit-btn" type="button" role="tab" class="flows-mode-btn" aria-selected="true">编辑画布</button>
+              <button id="flows-mode-run-btn" type="button" role="tab" class="flows-mode-btn" aria-selected="false">
+                <span id="flows-mode-live-dot" class="flows-live-dot" aria-hidden="true" hidden></span>
+                <span>运行实况</span>
+              </button>
+            </div>
+
+            <div class="flows-topbar-group">
+              <button id="flows-save-btn" type="button" class="flows-btn">保存</button>
+              <button id="flows-publish-btn" type="button" class="flows-btn">发布</button>
+              <button id="flows-launch-btn" type="button" class="flows-btn flows-btn-primary">▶ 运行</button>
+            </div>
+          </header>
+
+          <div id="flows-popover" class="flows-popover" role="menu" aria-label="选择协作流程" hidden></div>
+
+          <div id="flows-conflict-banner" class="flows-conflict-banner" role="alert" hidden>
+            <span>该流程在别处已有更新，当前未保存草稿已完整保留。</span>
+            <button id="flows-conflict-reload-btn" type="button" class="flows-btn">刷新远端版本</button>
+          </div>
+
+          <div class="flows-workspace">
+            <aside id="flows-pool-panel" class="flows-pool-panel" aria-label="流程动态员工与持续会话">
+              <div class="flows-pool-section">
+                <div class="flows-pool-head">
+                  <span class="flows-pool-title">动态员工</span>
+                  <button id="flows-pool-add-binding-btn" type="button" class="flows-pool-add-btn">+ 新增</button>
+                </div>
+                <p class="flows-pool-sub">运行时指定，单次运行中多节点复用同一人</p>
+                <div id="flows-pool-bindings-list" class="flows-pool-list"></div>
+              </div>
+
+              <div class="flows-pool-section">
+                <div class="flows-pool-head">
+                  <span class="flows-pool-title">持续会话</span>
+                  <button id="flows-pool-add-session-btn" type="button" class="flows-pool-add-btn">+ 新增</button>
+                </div>
+                <p class="flows-pool-sub">单次流程内保持上下文，多节点可发回同一会话</p>
+                <div id="flows-pool-sessions-list" class="flows-pool-list"></div>
+              </div>
+            </aside>
+
+            <div id="flows-canvas-viewport" class="flows-canvas-viewport" data-mode="edit" data-connecting="false">
+              <div id="flows-canvas-world" class="flows-canvas-world">
+                <div id="flows-frame" class="flows-frame" data-running="false" data-selected="false">
+                  <div id="flows-frame-header" class="flows-frame-header" title="点击编辑流程名称、总说明与负责人">
+                    <span id="flows-frame-title" class="flows-frame-title">协作流程</span>
+                    <span id="flows-frame-owner-chip" class="flows-owner-chip"></span>
+                  </div>
+                  <div id="flows-frame-brief" class="flows-frame-brief" hidden></div>
+                </div>
+
+                <div id="flows-groups-layer"></div>
+
+                <svg id="flows-edges-svg" class="flows-edges-svg" width="2400" height="1400">
+                  <defs>
+                    <marker id="flows-arrow-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                      <path d="M 1 1.6 L 9 5 L 1 8.4 z" class="flows-marker-muted"/>
+                    </marker>
+                    <marker id="flows-arrow-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                      <path d="M 1 1.6 L 9 5 L 1 8.4 z" class="flows-marker-accent"/>
+                    </marker>
+                    <marker id="flows-arrow-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                      <path d="M 1 1.6 L 9 5 L 1 8.4 z" class="flows-marker-warn"/>
+                    </marker>
+                  </defs>
+                  <g id="flows-edges-layer"></g>
+                  <g id="flows-guides-layer"></g>
+                  <path id="flows-draft-edge" class="flows-edge-draft-line" d="" hidden></path>
+                </svg>
+
+                <div id="flows-edge-labels-layer"></div>
+                <div id="flows-nodes-layer"></div>
+              </div>
+
+              <div id="flows-edit-dock" class="flows-bottom-dock">
+                <button id="flows-add-node-btn" type="button" class="flows-btn flows-btn-ghost">+ 节点</button>
+                <button id="flows-add-group-btn" type="button" class="flows-btn flows-btn-ghost">+ 分组框</button>
+                <button id="flows-connect-btn" type="button" class="flows-btn flows-btn-ghost" aria-pressed="false">↗ 连线</button>
+                <span class="flows-dock-sep" aria-hidden="true"></span>
+                <button id="flows-snap-btn" type="button" class="flows-btn flows-btn-ghost" aria-pressed="true">⊞ 吸附</button>
+                <button id="flows-tidy-btn" type="button" class="flows-btn flows-btn-ghost">✦ 自动整理</button>
+                <span class="flows-dock-sep" aria-hidden="true"></span>
+                <button id="flows-zoom-out-btn" type="button" class="flows-btn flows-btn-ghost flows-btn-icon" aria-label="缩小画布" title="缩小画布">−</button>
+                <span id="flows-zoom-text" class="flows-zoom-text">100%</span>
+                <button id="flows-zoom-in-btn" type="button" class="flows-btn flows-btn-ghost flows-btn-icon" aria-label="放大画布" title="放大画布">+</button>
+                <button id="flows-fit-btn" type="button" class="flows-btn flows-btn-ghost">适配</button>
+              </div>
+
+              <div id="flows-run-dock" class="flows-bottom-dock" hidden>
+                <button id="flows-run-fit-btn" type="button" class="flows-btn flows-btn-ghost">适配画布</button>
+              </div>
+
+              <aside id="flows-inspector" class="flows-inspector" aria-label="流程属性编辑" hidden>
+                <div class="flows-inspector-head">
+                  <h2 id="flows-inspector-title" class="flows-inspector-title">属性</h2>
+                  <button id="flows-inspector-close-btn" type="button" class="icon-btn icon-btn-sm" aria-label="关闭属性面板" title="关闭属性面板">
+                    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                      <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                </div>
+                <div id="flows-inspector-body" class="flows-inspector-body"></div>
+              </aside>
+            </div>
+
+            <aside id="flows-run-panel" class="flows-run-panel" aria-label="负责人汇报与干预" hidden>
+              <div class="flows-run-switcher">
+                <div id="flows-run-tabs-row" class="flows-run-tabs-row"></div>
+                <div class="flows-run-meta-bar">
+                  <div id="flows-run-coord-info" class="flows-run-coord-row"></div>
+                  <div class="flows-run-meta-right">
+                    <span id="flows-run-timer" class="flows-run-timer">00:00</span>
+                    <button id="flows-run-stop-btn" type="button" class="flows-stop-btn" hidden>停止</button>
+                  </div>
+                </div>
+                <div id="flows-run-alert" class="flows-run-alert" hidden></div>
+              </div>
+
+              <div id="flows-report-feed" class="flows-report-feed"></div>
+
+              <form id="flows-intervene-form" class="flows-intervene-dock" novalidate>
+                <div class="flows-intervene-box">
+                  <label for="flows-intervene-input" class="sr-only">发消息给流程负责人进行干预</label>
+                  <textarea id="flows-intervene-input" class="flows-textarea flows-intervene-textarea" rows="1" placeholder="发消息给负责人进行干预…"></textarea>
+                  <button id="flows-intervene-send-btn" type="submit" class="flows-btn flows-btn-primary" disabled>发送</button>
+                </div>
+              </form>
+            </aside>
+          </div>
+        </section>
+
+        <!-- Tab View 12: Projects Workbench (项目工作台 · Read-Only Master-Detail) -->
+        <section id="view-projects" class="pane-view projects-view" aria-label="项目工作台" hidden>
+          <header class="ws-topbar">
+            <div class="ws-topbar-left">
+              <h1 class="ws-topbar-title">项目工作台</h1>
+              <span id="projects-count-pill" class="ws-count-pill" hidden></span>
+            </div>
+            <div class="ws-topbar-right">
+              <button id="projects-refresh-btn" type="button" class="icon-btn" aria-label="刷新项目" title="刷新项目">
+                <svg class="refresh-svg" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="proj-body">
+            <aside class="proj-list-pane" aria-label="项目列表">
+              <div class="proj-search-wrap">
+                <label for="projects-search-input" class="sr-only">筛选项目</label>
+                <input id="projects-search-input" type="search" class="proj-search-input" placeholder="筛选项目…" autocomplete="off" spellcheck="false">
+              </div>
+
+              <div id="projects-list-error" class="banner banner-error proj-inline-banner" role="alert" hidden>
+                <p id="projects-list-error-text"></p>
+                <button id="projects-list-retry-btn" type="button" class="ghost-btn compact-btn">重试</button>
+              </div>
+
+              <div id="projects-list-loading" class="loading-row proj-inline-loading" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>加载项目…</span>
+              </div>
+
+              <div id="projects-list-empty" class="proj-empty-box" hidden>
+                <p id="projects-list-empty-text" class="proj-empty-title">暂无项目</p>
+              </div>
+
+              <ul id="projects-list" class="proj-list" role="list"></ul>
+            </aside>
+
+            <div class="proj-detail-pane" tabindex="0" aria-label="项目详情">
+              <div id="projects-detail-empty" class="proj-detail-empty" hidden>
+                <p class="proj-empty-title">选择左侧项目查看详情</p>
+              </div>
+
+              <div id="projects-detail-shell" class="proj-detail-shell" hidden>
+                <div id="projects-detail-hero" class="proj-hero"></div>
+
+                <div id="projects-detail-error" class="banner banner-error proj-inline-banner" role="alert" hidden>
+                  <p id="projects-detail-error-text"></p>
+                  <button id="projects-detail-retry-btn" type="button" class="ghost-btn compact-btn">重试</button>
+                </div>
+
+                <div id="projects-detail-loading" class="loading-row proj-detail-loading" hidden>
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span>读取详情…</span>
+                </div>
+
+                <div id="projects-home-layout" class="proj-home-layout">
+                  <div id="projects-detail-sections" class="proj-sections"></div>
+                  <section id="projects-photo-wall-wrap" class="proj-photo-wall-wrap" aria-label="项目照片墙" hidden>
+                    <div id="projects-photo-wall" class="proj-photo-wall" data-dragging="false"></div>
+                  </section>
+                </div>
+
+                <input id="projects-photo-input" type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" multiple hidden>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab View 13: Connectors (连接器 · Read-Only Device Status & Capabilities) -->
+        <section id="view-connectors" class="pane-view connectors-view" aria-label="连接器" hidden>
+          <header class="ws-topbar">
+            <div class="ws-topbar-left">
+              <h1 class="ws-topbar-title">连接器</h1>
+              <span id="connectors-device-pill" class="ws-device-pill" hidden></span>
+              <span id="connectors-summary-pill" class="ws-count-pill" hidden></span>
+            </div>
+            <div class="ws-topbar-right">
+              <button id="connectors-refresh-btn" type="button" class="icon-btn" aria-label="刷新连接器状态" title="刷新连接器状态">
+                <svg class="refresh-svg" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="conn-body" tabindex="0">
+            <div class="conn-inner">
+              <div id="connectors-error" class="banner banner-error" role="alert" hidden>
+                <p id="connectors-error-text"></p>
+                <button id="connectors-retry-btn" type="button" class="ghost-btn compact-btn">重试</button>
+              </div>
+
+              <div id="connectors-loading" class="loading-row" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>读取本设备连接器…</span>
+              </div>
+
+              <div id="connectors-empty" class="proj-empty-box conn-empty-box" hidden>
+                <p class="proj-empty-title">暂无连接器</p>
+              </div>
+
+              <div id="connectors-grid" class="conn-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <div id="toast-bar" class="toast-bar" role="status" aria-live="polite" hidden>
+          <span id="toast-text"></span>
+          <button id="toast-close" type="button" class="icon-btn toast-close-btn" aria-label="关闭提示" title="关闭">
+            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- Toggleable Local Factory Service Panel (hidden on legacy hosts without bridge.service) -->
+        <section id="service-panel" class="service-panel" role="region" aria-labelledby="service-panel-title" hidden>
+          <header class="service-panel-head">
+            <div class="service-panel-title-wrap">
+              <h2 id="service-panel-title" class="service-panel-title">工厂服务</h2>
+              <span id="service-core-badge" class="badge" data-tone="muted">检查中</span>
+            </div>
+            <div class="service-panel-head-actions">
+              <button id="service-refresh-btn" type="button" class="icon-btn icon-btn-sm" aria-label="刷新工厂服务状态" title="刷新状态">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.5-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" fill="none"/>
+                  <path d="M16.2 3.8v3h-3" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                </svg>
+              </button>
+              <button id="service-close-btn" type="button" class="icon-btn icon-btn-sm" aria-label="关闭服务面板" title="关闭 (Esc)">
+                <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                  <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div class="service-panel-body">
+            <div id="service-error" class="inline-alert service-inline-alert" role="alert" hidden>
+              <p id="service-error-text"></p>
+            </div>
+
+            <dl class="service-metrics">
+              <div class="service-metric">
+                <dt>本机任务</dt>
+                <dd id="service-native-val">未知</dd>
+              </div>
+              <div class="service-metric">
+                <dt>员工服务</dt>
+                <dd>
+                  <span id="service-emp-val">未知</span>
+                  <span id="service-emp-sub" class="service-metric-sub" hidden></span>
+                </dd>
+              </div>
+              <div id="service-lan-metric" class="service-metric service-metric-wide">
+                <dt>局域网地址</dt>
+                <dd id="service-lan-val" class="service-lan-code">未就绪</dd>
+              </div>
+            </dl>
+
+            <div id="service-restart-guard" class="service-guard" data-tone="warn" role="status" hidden>
+              <p id="service-restart-guard-text"></p>
+            </div>
+
+            <div class="service-actions">
+              <button id="service-start-btn" type="button" class="primary-btn compact-btn" hidden>启动服务</button>
+              <button id="service-restart-btn" type="button" class="ghost-btn compact-btn" hidden>重启桌面核心</button>
+              <button id="service-recover-btn" type="button" class="primary-btn compact-btn" hidden>一键恢复工厂</button>
+              <button id="service-pair-toggle-btn" type="button" class="ghost-btn compact-btn" aria-expanded="false" aria-controls="service-pair-box" hidden>手机扫码</button>
+            </div>
+
+            <div id="service-pair-box" class="service-pair-box" hidden>
+              <div id="service-pair-loading" class="service-pair-loading" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span>生成本地二维码…</span>
+              </div>
+
+              <div id="service-pair-error" class="inline-alert service-inline-alert" role="alert" hidden>
+                <p id="service-pair-error-text"></p>
+                <button id="service-pair-retry-btn" type="button" class="text-btn">重试</button>
+              </div>
+
+              <div id="service-pair-content" class="service-pair-content" hidden>
+                <div class="service-qr-frame">
+                  <canvas id="service-qr-canvas" class="service-qr-canvas" width="196" height="196" role="img" aria-label="家中 Hub 局域网地址二维码"></canvas>
+                </div>
+                <div class="service-pair-origin-row">
+                  <code id="service-pair-origin" class="service-pair-origin"></code>
+                  <button id="service-pair-copy-btn" type="button" class="icon-btn icon-btn-sm" aria-label="复制局域网地址" title="复制地址">
+                    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                      <rect x="7" y="7" width="9" height="9.5" rx="1.6" stroke="currentColor" stroke-width="1.5" fill="none"/>
+                      <path d="M13 7V5.2A1.6 1.6 0 0 0 11.4 3.6H5.6A1.6 1.6 0 0 0 4 5.2v6.6a1.6 1.6 0 0 0 1.6 1.6H7" stroke="currentColor" stroke-width="1.5" fill="none"/>
+                    </svg>
+                  </button>
+                </div>
+                <p class="service-pair-note">仅自动填写家中 Hub 地址，首次连接仍需原配对码或密码。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Start Collaboration Flow Dialog -->
+  <dialog id="flows-start-dialog" class="modal-dialog" aria-labelledby="flows-start-title">
+    <form id="flows-start-form" class="modal-card" novalidate>
+      <div class="modal-head">
+        <h2 id="flows-start-title" class="modal-title">运行协作流程</h2>
+        <button id="flows-start-close-btn" type="button" class="icon-btn" aria-label="关闭启动流程对话框" title="关闭 (Esc)">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="flows-start-task-input" class="field-label">本次任务</label>
+          <textarea id="flows-start-task-input" class="text-input flows-start-textarea" rows="3" placeholder="输入要交给流程负责人的任务内容…"></textarea>
+        </div>
+        <div id="flows-start-bindings" class="flows-start-bindings" hidden></div>
+        <p id="flows-start-error" class="field-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-foot">
+        <button id="flows-start-cancel-btn" type="button" class="ghost-btn">取消</button>
+        <button id="flows-start-submit-btn" type="submit" class="primary-btn">开始运行</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="service-recover-dialog" class="modal-dialog" aria-labelledby="service-recover-title" aria-describedby="service-recover-status">
+    <div class="modal-card">
+      <div class="modal-head"><h2 id="service-recover-title" class="modal-title">恢复本机工厂</h2></div>
+      <div class="modal-body">
+        <p>检查桌面核心、工厂 Web、Pi 调度、Codex 和守护。只拉起缺失的服务，不停止正在运行的任务。</p>
+        <p id="service-recover-status" role="status"></p>
+        <ul id="service-recover-results"></ul>
+      </div>
+      <div class="modal-foot">
+        <button id="service-recover-close" class="ghost-btn" type="button" autofocus>关闭</button>
+        <button id="service-recover-confirm" class="primary-btn" type="button">开始恢复</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="service-restart-dialog" class="modal-dialog" aria-labelledby="service-restart-title" aria-describedby="service-restart-detail">
+    <form method="dialog" class="modal-card">
+      <div class="modal-head">
+        <h2 id="service-restart-title" class="modal-title">重启桌面核心？</h2>
+      </div>
+      <div class="modal-body">
+        <p id="service-restart-detail">客户端会短暂断开并重新连接。只重启桌面核心，不重启工厂员工服务、Codex 后端或手机中转。</p>
+      </div>
+      <div class="modal-foot">
+        <button id="service-restart-cancel" class="ghost-btn" type="submit" value="cancel" autofocus>取消</button>
+        <button id="service-restart-confirm" class="primary-btn" type="submit" value="restart">重启核心</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modern In-App Tool Approval Modal (with Remember / Auto-Approve Option) -->
+  <dialog id="approval-dialog" class="modal-dialog approval-dialog" aria-labelledby="approval-dialog-title">
+    <form id="approval-form" class="modal-card approval-card" novalidate>
+      <div class="modal-head approval-head">
+        <div class="approval-head-title-wrap">
+          <span class="approval-shield-badge" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16">
+              <path d="M10 2.5L4 5v4.6c0 3.7 2.5 6.6 6 7.9 3.5-1.3 6-4.2 6-7.9V5l-6-2.5z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" fill="none"/>
+              <path d="M7.3 10.1l1.9 1.9 3.6-3.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+          </span>
+          <div class="approval-head-copy">
+            <h2 id="approval-dialog-title" class="modal-title">需要你的确认</h2>
+            <span id="approval-dialog-rule-tag" class="approval-rule-tag" hidden></span>
+          </div>
+        </div>
+        <button id="approval-close-btn" type="button" class="icon-btn" aria-label="拒绝并关闭" title="取消 (Esc)">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body approval-body">
+        <div id="approval-dialog-caps" class="approval-caps" hidden></div>
+        <pre id="approval-dialog-detail" class="approval-detail"></pre>
+      </div>
+
+      <div class="modal-foot approval-foot">
+        <label class="approval-remember-label" for="approval-remember-check">
+          <input id="approval-remember-check" type="checkbox" class="approval-remember-check">
+          <span id="approval-remember-text">下次自动通过</span>
+        </label>
+        <div class="approval-foot-btns">
+          <button id="approval-cancel-btn" type="button" class="ghost-btn">取消</button>
+          <button id="approval-allow-btn" type="submit" class="primary-btn">允许</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Create Named Session Modal (Multi-Provider + Model Picker) -->
+  <dialog id="create-dialog" class="modal-dialog" aria-labelledby="create-dialog-title">
+    <form id="create-form" class="modal-card" novalidate>
+      <div class="modal-head">
+        <h2 id="create-dialog-title" class="modal-title">新建普通会话</h2>
+        <button id="create-close-btn" type="button" class="icon-btn" aria-label="关闭对话框" title="关闭 (Esc)">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="create-provider-select" class="field-label">客户端</label>
+          <select id="create-provider-select" class="select-input"></select>
+        </div>
+
+        <div id="create-codex-account-group" class="field-group" hidden>
+          <div class="field-label-row">
+            <label for="create-codex-account-select" class="field-label">Codex 账号</label>
+            <div class="codex-create-status-row">
+              <span id="create-codex-account-status" class="field-counter">跟随默认</span>
+              <button id="create-codex-account-quota-btn" type="button" class="text-btn codex-inline-quota-btn" hidden>查额度</button>
+            </div>
+          </div>
+          <select id="create-codex-account-select" class="select-input">
+            <option value="">跟随默认</option>
+          </select>
+          <p id="create-codex-account-quota-note" class="codex-quota-inline-note" hidden></p>
+        </div>
+
+        <div class="field-group">
+          <div class="field-label-row">
+            <label for="create-model-select" class="field-label">模型</label>
+            <span id="create-model-status" class="field-counter">客户端默认</span>
+          </div>
+          <select id="create-model-select" class="select-input">
+            <option value="">客户端默认</option>
+          </select>
+          <div id="create-custom-model-wrap" class="custom-model-wrap" hidden>
+            <label for="create-custom-model-input" class="sr-only">自定义模型名称</label>
+            <input
+              id="create-custom-model-input"
+              class="text-input"
+              type="text"
+              maxlength="120"
+              autocomplete="off"
+              placeholder="输入自定义模型名称，如 gpt-5.4"
+            >
+          </div>
+        </div>
+
+        <div id="create-effort-group" class="field-group" hidden>
+          <div class="field-label-row">
+            <label for="create-effort-select" class="field-label">思考深度</label>
+            <span id="create-effort-status" class="field-counter">跟随默认</span>
+          </div>
+          <select id="create-effort-select" class="select-input">
+            <option value="">跟随默认</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <div class="field-label-row">
+            <label for="create-title-input" class="field-label">对话名称（可选）</label>
+            <span id="create-title-count" class="field-counter">0 / 80</span>
+          </div>
+          <input
+            id="create-title-input"
+            class="text-input"
+            type="text"
+            maxlength="80"
+            autocomplete="off"
+            placeholder="留空默认“新会话”"
+          >
+          <p id="create-error" class="field-error" role="alert" hidden></p>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="create-cancel-btn" type="button" class="ghost-btn">取消</button>
+        <button id="create-submit-btn" type="submit" class="primary-btn">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Promote Ordinary Session to Employee Application Dialog -->
+  <dialog id="promote-dialog" class="modal-dialog" aria-labelledby="promote-dialog-title">
+    <form id="promote-form" class="modal-card" novalidate>
+      <div class="modal-head">
+        <h2 id="promote-dialog-title" class="modal-title">申请转员工</h2>
+        <button id="promote-close-btn" type="button" class="icon-btn" aria-label="关闭申请转员工对话框" title="关闭 (Esc)">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <p id="promote-honest-note" class="promote-honest-note">将向管理员提交正式入职申请；原会话会保留，不会自动接管当前原生线程。</p>
+
+        <div id="promote-no-session-box" class="promote-empty-box" hidden>
+          <p class="empty-title">当前还没有可用于提交申请的会话</p>
+          <p class="empty-desc">当前桌面宿主通过「基于会话提交入职申请」受理正式员工，请先新建一个会话后再发起申请。</p>
+          <button id="promote-create-session-btn" type="button" class="primary-btn compact-btn">先新建会话</button>
+        </div>
+
+        <div id="promote-fields-wrap">
+          <div id="promote-session-group" class="field-group" hidden>
+            <label for="promote-session-select" class="field-label">申请来源会话</label>
+            <select id="promote-session-select" class="select-input"></select>
+          </div>
+
+          <div class="field-group">
+            <label for="promote-name-input" class="field-label">员工名称</label>
+            <input
+              id="promote-name-input"
+              class="text-input"
+              type="text"
+              maxlength="40"
+              autocomplete="off"
+              placeholder="输入拟入职员工名称"
+            >
+          </div>
+
+          <div class="field-group">
+            <label for="promote-role-select" class="field-label">员工角色</label>
+            <select id="promote-role-select" class="select-input">
+              <option value="programmer">程序员 (programmer)</option>
+              <option value="researcher">研究员 (researcher)</option>
+              <option value="designer">设计师 (designer)</option>
+              <option value="tester">测试工程师 (tester)</option>
+            </select>
+          </div>
+        </div>
+
+        <p id="promote-error" class="field-error" role="alert" hidden></p>
+      </div>
+
+      <div class="modal-foot">
+        <button id="promote-cancel-btn" type="button" class="ghost-btn">取消</button>
+        <button id="promote-submit-btn" type="submit" class="primary-btn">提交入职申请</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Chat Image Lightbox Dialog -->
+  <dialog id="chat-image-lightbox" class="modal-dialog image-lightbox-dialog" aria-labelledby="chat-image-lightbox-title">
+    <div class="image-lightbox-card">
+      <div class="image-lightbox-head">
+        <span id="chat-image-lightbox-title" class="image-lightbox-title">图片预览</span>
+        <div class="image-lightbox-actions">
+          <button id="chat-image-lightbox-zoom-btn" type="button" class="ghost-btn compact-btn">原寸 1:1</button>
+          <button id="chat-image-lightbox-close-btn" type="button" class="icon-btn" aria-label="关闭图片预览" title="关闭 (Esc)">
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div id="chat-image-lightbox-stage" class="image-lightbox-stage" data-zoom="fit">
+        <img id="chat-image-lightbox-img" class="image-lightbox-img" alt="">
+        <p id="chat-image-lightbox-error" class="image-lightbox-error" hidden>图片未能加载。</p>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Session Row Context Menu -->
+  <div id="session-context-menu" class="context-menu" role="menu" aria-label="会话操作" hidden></div>
+
+  <!-- Keyboard Shortcuts Dialog -->
+  <dialog id="shortcuts-dialog" class="modal-dialog" aria-labelledby="shortcuts-dialog-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="shortcuts-dialog-title" class="modal-title">键盘快捷键</h2>
+        <button id="shortcuts-close-btn" type="button" class="icon-btn" aria-label="关闭快捷键说明" title="关闭 (Esc)">
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <dl class="shortcut-list">
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>N</kbd></dt><dd>打开新建菜单（选择会话 / 员工；再按 Enter 或 Ctrl+N 立即新建会话）</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>T</kbd></dt><dd>新建标签（会话 / 浏览器 / 文件）</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>Tab</kbd></dt><dd>下一个标签页</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Tab</kbd></dt><dd>上一个标签页</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>W</kbd></dt><dd>关闭当前标签页</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>1</kbd>–<kbd>9</kbd></dt><dd>跳转到指定标签页</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>A</kbd></dt><dd>搜索全部打开的标签</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>Enter</kbd></dt><dd>发送消息</dd></div>
+          <div class="shortcut-item"><dt><kbd>Enter</kbd></dt><dd>换行（兼容中文输入法）</dd></div>
+          <div class="shortcut-item"><dt><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>切换普通会话</dd></div>
+          <div class="shortcut-item"><dt><kbd>Ctrl</kbd> + <kbd>B</kbd></dt><dd>窄窗展开 / 收起侧边栏</dd></div>
+          <div class="shortcut-item"><dt><kbd>Esc</kbd></dt><dd>关闭弹窗或抽屉</dd></div>
+        </dl>
+      </div>
+      <div class="modal-foot">
+        <button id="shortcuts-ok-btn" type="button" class="primary-btn">完成</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Reusable CSP-Safe SVG Icon Templates -->
+  <template id="avatar-placeholder-tpl">
+    <svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true">
+      <circle cx="10" cy="7.2" r="3.1" fill="currentColor"/>
+      <path d="M4.4 16.2c.4-2.8 2.6-4.4 5.6-4.4s5.2 1.6 5.6 4.4" fill="currentColor"/>
+    </svg>
+  </template>
+
+  <template id="icon-copy-tpl">
+    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+      <rect x="7" y="7" width="9" height="9.5" rx="1.6" stroke="currentColor" stroke-width="1.5" fill="none"/>
+      <path d="M13 7V5.2A1.6 1.6 0 0 0 11.4 3.6H5.6A1.6 1.6 0 0 0 4 5.2v6.6a1.6 1.6 0 0 0 1.6 1.6H7" stroke="currentColor" stroke-width="1.5" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-check-tpl">
+    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+      <path d="M4.5 10.5l3.6 3.6L15.5 6.5" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-plus-tpl">
+    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+      <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>
+  </template>
+
+  <template id="icon-chevron-tpl">
+    <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+      <path d="M7.5 5l5 5-5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-theme-auto-tpl">
+    <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+      <circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.5" fill="none"/>
+      <path d="M10 3.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/>
+    </svg>
+  </template>
+
+  <template id="icon-theme-light-tpl">
+    <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+      <circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.5" fill="none"/>
+      <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>
+  </template>
+
+  <template id="icon-theme-dark-tpl">
+    <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+      <path d="M15.4 12.6A6.2 6.2 0 0 1 7.4 4.6a6.5 6.5 0 1 0 8 8z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-file-folder-tpl">
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <path d="M2.8 6a1.6 1.6 0 0 1 1.6-1.6h3.4l1.6 1.6h6.2a1.6 1.6 0 0 1 1.6 1.6v6.8a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-file-markdown-tpl">
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <rect x="3" y="4.2" width="14" height="11.6" rx="1.8" stroke="currentColor" stroke-width="1.4" fill="none"/>
+      <path d="M5.6 13V7.5l2.2 2.6L10 7.5V13M13.6 7.5v5.2m0 0-1.6-1.6m1.6 1.6 1.6-1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-file-image-tpl">
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <rect x="3" y="4" width="14" height="12" rx="1.8" stroke="currentColor" stroke-width="1.4" fill="none"/>
+      <circle cx="7.4" cy="8.2" r="1.3" fill="currentColor"/>
+      <path d="M4.2 14.4l3.6-3.4 2.4 2.2 2.5-2.6 3.1 3.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-file-code-tpl">
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <path d="M7.2 6.5L3.6 10l3.6 3.5M12.8 6.5L16.4 10l-3.6 3.5M11 4.8l-2 10.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-file-text-tpl">
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <path d="M5.2 3.2h6.2l3.4 3.4v10.2a1.2 1.2 0 0 1-1.2 1.2H5.2A1.2 1.2 0 0 1 4 16.8V4.4a1.2 1.2 0 0 1 1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill="none"/>
+      <path d="M7 9.4h6M7 12.2h6M7 15h3.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+    </svg>
+  </template>
+
+  <template id="icon-file-generic-tpl">
+    <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+      <path d="M5.2 3.2h6.2l3.4 3.4v10.2a1.2 1.2 0 0 1-1.2 1.2H5.2A1.2 1.2 0 0 1 4 16.8V4.4a1.2 1.2 0 0 1 1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill="none"/>
+      <path d="M11.2 3.4v3.4h3.4" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill="none"/>
+    </svg>
+  </template>
+
+  <template id="icon-drive-tpl">
+    <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+      <rect x="2.5" y="4.5" width="15" height="11" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/>
+      <path d="M2.5 11.8h15M13.6 13.7h1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+    </svg>
+  </template>
+
+  <div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

@@ -33,16 +33,15 @@ export function normalizeClaudeEffort(thinking) {
 
 export function extractClaudeUsage(usage = {}) {
   const inputTokens = numberValue(usage.inputTokens, usage.input_tokens, usage.input, usage.promptTokens, usage.prompt_tokens);
-  const cachedInputTokens =
-    numberValue(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input) +
-    numberValue(usage.cacheReadInputTokens, usage.cache_read_input_tokens, usage.cache_read_tokens, usage.cache_read) +
-    numberValue(usage.cacheCreationInputTokens, usage.cache_creation_input_tokens, usage.cache_creation_tokens, usage.cache_creation) +
+  const cacheReadTokens = numberValue(usage.cacheReadTokens, usage.cacheReadInputTokens, usage.cache_read_input_tokens, usage.cache_read_tokens, usage.cache_read);
+  const cacheWriteTokens = numberValue(usage.cacheWriteTokens, usage.cacheCreationInputTokens, usage.cache_creation_input_tokens, usage.cache_creation_tokens, usage.cache_creation) ||
     numberValue(usage.cacheCreation?.ephemeral_1h_input_tokens, usage.cache_creation?.ephemeral_1h_input_tokens) +
     numberValue(usage.cacheCreation?.ephemeral_5m_input_tokens, usage.cache_creation?.ephemeral_5m_input_tokens);
+  const cachedInputTokens = Math.max(cacheReadTokens + cacheWriteTokens, numberValue(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input));
   const outputTokens = numberValue(usage.outputTokens, usage.output_tokens, usage.output, usage.completionTokens, usage.completion_tokens);
   const reasoningOutputTokens = numberValue(usage.reasoningOutputTokens, usage.reasoning_output_tokens, usage.reasoningOutput, usage.reasoning_output);
-  const totalTokens = numberValue(usage.totalTokens, usage.total_tokens, usage.total) || inputTokens + outputTokens;
-  return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
+  const totalTokens = inputTokens + cachedInputTokens + outputTokens;
+  return { inputTokens, cachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningOutputTokens, totalTokens };
 }
 
 export function assertClaudeSessionBinding(worker) {
@@ -110,11 +109,7 @@ export function buildClaudeCliArgs({ worker, taskContent, systemPrompt }) {
 
 function resultFromUsage(result, usage) {
   const parsed = extractClaudeUsage(usage);
-  result.inputTokens = parsed.inputTokens;
-  result.cachedInputTokens = parsed.cachedInputTokens;
-  result.outputTokens = parsed.outputTokens;
-  result.reasoningOutputTokens = parsed.reasoningOutputTokens;
-  result.totalTokens = parsed.totalTokens;
+  Object.assign(result, parsed);
 }
 
 function modelFromModelUsage(modelUsage) {
@@ -123,7 +118,7 @@ function modelFromModelUsage(modelUsage) {
   return entries[0] || "";
 }
 
-function addClaudeEvent(message, state, onEvent) {
+export function addClaudeEvent(message, state, onEvent) {
   if (!message || typeof message !== "object") return;
 
   if (message.type === "system" && message.subtype === "init") {
@@ -164,7 +159,18 @@ function addClaudeEvent(message, state, onEvent) {
 
   if (message.type === "assistant" && message.message) {
     if (message.message.model) state.result.model = message.message.model;
-    if (message.message.usage && !state.seenFinalResult) resultFromUsage(state.result, message.message.usage);
+    if (message.message.usage && !state.seenFinalResult) {
+      // Assistant usage is per model message; the closing result is a run total.
+      // Replace snapshots by native message id, never add a repeated message twice.
+      state.assistantUsages ||= new Map();
+      if (message.message.id) {
+        state.assistantUsages.set(message.message.id, extractClaudeUsage(message.message.usage));
+        for (const key of ['inputTokens','cachedInputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','reasoningOutputTokens','totalTokens'])
+          state.result[key] = [...state.assistantUsages.values()].reduce((sum, u) => sum + (u[key] || 0), 0);
+        onEvent({ type: 'usage', ...Object.fromEntries(['inputTokens','cachedInputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','reasoningOutputTokens','totalTokens'].map(k => [k,state.result[k]])),
+          model: state.result.model, tokenUsageSchema: 'claude-exclusive-v1' });
+      }
+    }
     if (message.message.stop_reason) state.result.stopReason = message.message.stop_reason;
     return;
   }
@@ -177,7 +183,11 @@ function addClaudeEvent(message, state, onEvent) {
     state.result.model = message.model || modelFromModelUsage(message.modelUsage) || state.result.model;
     state.result.claudeSessionId = clean(message.session_id || message.sessionId) || state.result.claudeSessionId;
     if (clean(message.session_id || message.sessionId)) state.observedSessionId = true;
-    if (message.usage) resultFromUsage(state.result, message.usage);
+    if (message.usage) {
+      resultFromUsage(state.result, message.usage);
+      onEvent({ type: 'usage', ...Object.fromEntries(['inputTokens','cachedInputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','reasoningOutputTokens','totalTokens'].map(k => [k,state.result[k]])),
+        model: state.result.model, tokenUsageSchema: 'claude-exclusive-v1' });
+    }
     if (message.is_error || message.subtype === "error" || message.api_error_status) {
       state.result.exitCode = 1;
       state.result.errorMessage = message.error || message.api_error_status || message.stop_reason || "Claude CLI returned an error";

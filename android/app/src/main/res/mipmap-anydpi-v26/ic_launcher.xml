@@ -1,0 +1,5 @@
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/icon_blue" />
+    <!-- C2 artwork occupies ~72%; this inset keeps both animals inside the safe circle. -->
+    <foreground><inset android:inset="4%"><bitmap android:src="@drawable/app_icon" android:gravity="fill" /></inset></foreground>
+</adaptive-icon>

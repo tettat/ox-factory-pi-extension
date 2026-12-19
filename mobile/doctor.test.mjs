@@ -26,7 +26,7 @@ function fixture(t) {
   const fetchImpl = async (url, options) => {
     assert.equal(options.redirect, 'error'); assert.ok(options.signal); assert.equal(options.headers, undefined);
     assert.ok([config.hub + '/health', config.factoryUrl + '/api/health'].includes(String(url)));
-    return { ok: true, json: async () => ({ service: 'ox-factory-mobile-hub' }) };
+    return { ok: true, json: async () => ({ service: String(url).startsWith(config.factoryUrl) ? 'ox-factory-web-dashboard' : 'ox-factory-mobile-hub' }) };
   };
   return { root, config, now, pid, lock, health, fetchImpl, probe: () => {},
     advance(ms) { time += ms; }, inspect: () => inspectConnectorHealth(config, lock, { now }) };
@@ -111,6 +111,20 @@ test('doctor supports remote-only connector and local Hub plus connector without
   report = await inspectMobileState(f.root, f); assert.equal(report.ready, true);
   writeJson(join(f.root, 'hub-config.json'), { origin: 'https://another.example.com' });
   report = await inspectMobileState(f.root, f); assert.equal(report.ready, false); assert.ok(report.issues.includes('HUB_TARGET_MISMATCH'));
+});
+
+test('doctor and live heartbeat distinguish verified unified reads from a healthy legacy Web', async t => {
+  const f = fixture(t), ownerInstanceId = 'uk_' + f.pid + '_01020304';
+  writeJson(join(f.config.workersDir, 'unified-kernel-endpoint.json'), { version: 2, pid: f.pid, port: 39999, ownerInstanceId });
+  f.health('connected', 'unified-kernel');
+  const report = await inspectMobileState(f.root, { ...f, fetchImpl: async (url, opts) => {
+    if (String(url) === 'http://127.0.0.1:39999/api/health') return { ok: true, json: async () => ({ service: 'ox-factory-unified-kernel', ownerInstanceId }) };
+    assert.equal(String(url), f.config.hub + '/health');
+    return f.fetchImpl(url, opts);
+  } });
+  assert.equal(report.ready, true);
+  assert.equal(report.factorySource, 'unified-kernel');
+  assert.equal(report.connectorRuntime.health.factorySource, 'unified-kernel');
 });
 
 test('doctor missing state is read-only and a standalone Hub needs both its lock and health endpoint', async t => {

@@ -72,3 +72,14 @@ test('a previously tracked worker is still eligible after becoming idle and read
   const tracked = [JSON.stringify([d.id, worker.id])];
   assert.equal(conversationCandidates([d], { tracked })[0].worker, worker.id);
 });
+test('attention mutes alerts, not IM content delivery: raw unread still warms muted conversations within existing budgets', () => {
+  const workers = ['auto', 'mute', 'collapse', 'follow'].map(attention => ({ id: attention, manager: 'leader', attention, unreadCount: 9, status: 'busy' }));
+  const devices = [{ id: 'one', online: true, snapshot: { workers } }, { id: 'two', online: true, snapshot: { workers: [{ id: 'mute', unreadCount: 1, attention: 'follow' }] } }];
+  const keys = workers.map(w => JSON.stringify(['one', w.id]));
+  const options = { selected: 'one', favorites: keys, tracked: keys, recent: Object.fromEntries(keys.map(k => [k, Date.now()])) };
+  const candidates = conversationCandidates(devices, options);
+  assert.equal(candidates.length, 5);
+  for (const worker of workers) assert.ok(candidates.some(c => c.deviceId === 'one' && c.worker === worker.id));
+  assert.ok(candidates.some(c => c.deviceId === 'two' && c.worker === 'mute'));
+  assert.equal(conversationCandidates(devices, { ...options, openedWorker: 'collapse' })[0].worker, 'collapse');
+});

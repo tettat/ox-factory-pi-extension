@@ -1,0 +1,10 @@
+Offline Chinese speech recognition
+
+Vosk API 0.3.75: https://github.com/alphacep/vosk-api (Apache-2.0)
+vosk-model-small-cn-0.22: https://alphacephei.com/vosk/models (Apache-2.0)
+Model archive SHA-256: 3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba
+JNA 5.18.1: https://github.com/java-native-access/jna (Apache-2.0 option)
+
+Recognition runs on this phone. No speech recording is saved or uploaded.
+Only the final text is sent through the user's paired factory connection.
+See LICENSE-APACHE-2.0.txt for the license.

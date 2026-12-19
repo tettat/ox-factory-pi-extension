@@ -75,6 +75,10 @@ import {
   type SpawnResult,
   type StreamEvent,
 } from "./spawner.ts";
+import { readZcodeRuntime } from "./zcode-backend.mjs";
+import { assertAgyWorkerBinding, resolveAgyHireModel } from "./agy-worker.mjs";
+import { canSteerAgyAcp } from "./agy-acp.mjs";
+import { cancelModelSwitch, cleanSwitchHandoff, pendingModelSwitches, readModelSwitch, requestModelSwitch, SWITCH_HANDOFF_TASK, updatePendingModelSwitch, validateCodexSwitch } from "./model-switch.mjs";
 import { assertWorkerThinkingSupported, createCodexWorkerThread, normalizeCodexModel } from "./codex-backend.mjs";
 import {
   appendJobEvent,
@@ -83,7 +87,7 @@ import {
   formatJobDetails,
   formatJobLine,
   isTerminalJob,
-  listJobs,
+  listHealthyJobs as listJobs,
   recoverOpenJobsOnStartup,
   readJobEventsSince,
   readJob,
@@ -92,6 +96,7 @@ import {
 } from "./jobs.mjs";
 import { formatPickedJob, parsePickCommandArgs, pickUnreadJob } from "./job-pick.mjs";
 import { shouldRunInProcess } from "./queue-utils.mjs";
+import { promoteQueuedJobToSteer, cancelOnlyQueuedJob } from "./queue-steer.mjs";
 import { buildFactoryReportContext, formatFactoryReportContext } from "./report-context.mjs";
 import { buildFactoryTokenReport, formatFactoryTokenReport } from "./token-report.mjs";
 import {
@@ -110,6 +115,7 @@ import {
   formatMessages,
   formatPermissions,
   grantPermission,
+  grantNewHireCollaboration,
   hasPermission,
   isFactoryAdmin,
   listMessages,
@@ -192,6 +198,7 @@ import {
   startOutsourceRunJob,
 } from "./outsource-dispatcher.mjs";
 import { getWorkerRegistrySnapshot } from "./worker-registry-snapshot.mjs";
+import { findActiveCodexJobRecoveries, takeReadyCodexSteers } from "./codex-job-recovery.mjs";
 
 // ─── Role Schema ────────────────────────────────────────
 
@@ -267,6 +274,8 @@ function spawnSucceeded(r: SpawnResult): boolean {
 function backendDisplayName(backend: string | undefined): string {
   if (backend === "codex") return "Codex app-server";
   if (backend === "claude") return "Claude Code CLI";
+  if (backend === "agy") return "Google Antigravity CLI";
+  if (backend === "zcode") return "ZCode";
   if (backend === "kimi") return "Kimi Code CLI";
   return "Pi CLI";
 }
@@ -283,6 +292,13 @@ function workerUnavailableReason(w: Worker | undefined, name: string): string {
   }
   if ((w.backend ?? "pi") === "kimi" && w.kimiSessionInitialized && !String(w.kimiSessionId || "").trim()) {
     return `员工 "${name}" 缺少 Kimi session 绑定；请先修复 kimiSessionId 或重新招募。`;
+  }
+  if (w.backend === "agy") {
+    try { assertAgyWorkerBinding(w); }
+    catch (error) { return String(error instanceof Error ? error.message : error); }
+  }
+  if ((w.backend ?? "pi") === "zcode" && w.zcodeSessionInitialized && !String(w.zcodeSessionId || "").trim()) {
+    return `员工 "${name}" 缺少 ZCode session 绑定；请先修复 zcodeSessionId 或重新招募。`;
   }
   return "";
 }
@@ -309,6 +325,7 @@ function recoverWorkerFromRegistrySnapshot(workerId: string): Worker | undefined
       "codexApprovalPolicy",
       "codexSandbox",
       "codexThreadHandoff",
+      "modelSwitchHandoff",
       "claudeSessionId",
       "claudeSessionInitialized",
       "claudeCwd",
@@ -319,9 +336,17 @@ function recoverWorkerFromRegistrySnapshot(workerId: string): Worker | undefined
       "claudeDisallowedTools",
       "claudeBare",
       "kimiSessionId",
+      "zcodeSessionId",
       "kimiSessionInitialized",
+      "zcodeSessionInitialized",
       "kimiCwd",
+      "zcodeCwd",
       "kimiCommand",
+      "zcodeCommand",
+      "zcodeConfigFile",
+      "agyConversationId",
+      "agySessionInitialized",
+      "agyCwd",
       "sessionFile",
     ] as const;
     for (const field of fields) {
@@ -351,6 +376,7 @@ function recoverWorkerFromRegistrySnapshot(workerId: string): Worker | undefined
     codexApprovalPolicy: snapshot.codexApprovalPolicy,
     codexSandbox: snapshot.codexSandbox,
     codexThreadHandoff: snapshot.codexThreadHandoff,
+    modelSwitchHandoff: snapshot.modelSwitchHandoff,
     claudeSessionId: snapshot.claudeSessionId,
     claudeSessionInitialized: snapshot.claudeSessionInitialized,
     claudeCwd: snapshot.claudeCwd,
@@ -361,9 +387,17 @@ function recoverWorkerFromRegistrySnapshot(workerId: string): Worker | undefined
     claudeDisallowedTools: snapshot.claudeDisallowedTools,
     claudeBare: snapshot.claudeBare,
     kimiSessionId: snapshot.kimiSessionId,
+    zcodeSessionId: snapshot.zcodeSessionId,
     kimiSessionInitialized: snapshot.kimiSessionInitialized,
+    zcodeSessionInitialized: snapshot.zcodeSessionInitialized,
     kimiCwd: snapshot.kimiCwd,
+    zcodeCwd: snapshot.zcodeCwd,
     kimiCommand: snapshot.kimiCommand,
+    zcodeCommand: snapshot.zcodeCommand,
+    zcodeConfigFile: snapshot.zcodeConfigFile,
+    agyConversationId: snapshot.agyConversationId,
+    agySessionInitialized: snapshot.agySessionInitialized,
+    agyCwd: snapshot.agyCwd,
     status: snapshot.status || "idle",
     hired: snapshot.hired || new Date().toISOString().slice(0, 10),
     projects: [],
@@ -654,9 +688,30 @@ type PendingWorkerJob = {
 const workerJobQueues = new Map<string, PendingWorkerJob[]>();
 const workerRunningJobs = new Map<string, any>();
 const workerJobControllers = new Map<string, AbortController>();
+const modelHandoffBarriers = new Map<string, string>();
 
-function canSteerActiveCodexTurn(worker: Worker) {
-  return (worker.backend ?? "pi") === "codex" && Boolean(worker.codexActiveTurnId) && workerRunningJobs.has(worker.id);
+function canSteerActiveTurn(worker: Worker) {
+  if(!workerRunningJobs.has(worker.id) || workerRunningJobs.get(worker.id)?.id === modelHandoffBarriers.get(worker.id))return false;
+  return worker.backend === "agy" ? canSteerAgyAcp(worker.id) :
+    worker.backend === "codex" && Boolean(worker.codexActiveTurnId);
+}
+
+function flushQueuedWorkerSteers(workerId: string) {
+  const worker = workers.get(workerId);
+  const queue = workerJobQueues.get(workerId);
+  if (!worker || !queue) return;
+  const ready = takeReadyCodexSteers(queue, canSteerActiveTurn(worker));
+  for (const item of ready) {
+    try {
+      if (isTerminalJob(readJob(item.job))) {
+        item.resolve(abortedSpawnResult(item.job, "queued steer is already terminal"));
+        continue;
+      }
+      const handle = startWorkerJobQueued(item.options, item.job, item.onEvent, item.onStarted);
+      handle.promise.then(item.resolve, item.reject);
+    } catch (error) { item.reject(error); }
+  }
+  refreshWorkerQueuePositions(workerId);
 }
 
 function abortedSpawnResult(job: any, reason: string): SpawnResult {
@@ -865,6 +920,8 @@ async function drainWorkerJobQueue(workerId: string) {
     if (!pruned) return;
   }
   const queue = workerJobQueues.get(workerId);
+  const handoff = modelHandoffBarriers.get(workerId);
+  if (handoff && queue?.[0]?.job.id !== handoff) return;
   const item = queue?.shift();
   if (!item) return;
 
@@ -874,7 +931,10 @@ async function drainWorkerJobQueue(workerId: string) {
   refreshWorkerQueuePositions(workerId);
 
   try {
-    const handle = startWorkerJob({ ...item.options, signal: item.controller.signal }, item.job, item.onEvent);
+    const handle = startWorkerJob({ ...item.options, signal: item.controller.signal }, item.job, (event) => {
+      item.onEvent?.(event);
+      if (event.type === "codex_turn" || event.type === "agy_acp_ready") setTimeout(() => flushQueuedWorkerSteers(workerId), 0);
+    });
     item.onStarted?.(readJob(item.job));
     const result = await handle.promise;
     item.resolve(result);
@@ -904,9 +964,15 @@ function startWorkerJobQueued(
   const workerId = options.worker.id;
   if (
     job.deliveryMode === "steer" &&
-    canSteerActiveCodexTurn(options.worker)
+    canSteerActiveTurn(options.worker)
   ) {
-    const handle = startWorkerJob(options, job, onEvent);
+    const parent = workerRunningJobs.get(workerId);
+    const handle = startWorkerJob({ ...options, agySteer:options.worker.backend==="agy",
+      onSteerSent: () => {
+        updateJob(job,{steerDelivery:"sent",queuedBehind:parent?.id,queuePosition:undefined});
+        if(parent)appendJobEvent(parent,{type:"steer",text:options.task,queuedJobId:job.id,
+          attachmentIds:(options.attachments||[]).map(a=>a.id),attachmentMentions:options.attachmentMentions});
+      } }, job, onEvent);
     onStarted?.(readJob(job));
     return handle;
   }
@@ -946,6 +1012,7 @@ export default function (pi: ExtensionAPI) {
   let webTalkPoller: ReturnType<typeof setInterval> | null = null;
   let webTalkDraining = false;
   let webTalkControlDraining = false;
+  let modelSwitchDraining = false;
   let mainAgentTalkPoller: ReturnType<typeof setInterval> | null = null;
   let mainAgentTalkDraining = false;
   let workerTaskPoller: ReturnType<typeof setInterval> | null = null;
@@ -960,8 +1027,93 @@ export default function (pi: ExtensionAPI) {
     webTalkPoller = setInterval(() => {
       void drainWebTalkRequests(lastSessionCtx);
       void drainWebTalkJobControls(lastSessionCtx);
+      void drainModelSwitches();
     }, 1000);
     (webTalkPoller as any).unref?.();
+  }
+
+  async function drainModelSwitches() {
+    if (!initialized || modelSwitchDraining) return;
+    modelSwitchDraining = true;
+    try {
+      for (const r of pendingModelSwitches(getWorkersDir()).slice(0,20)) {
+        const w = recoverWorkerFromRegistrySnapshot(r.worker);
+        const busy = () => (!r.summaryJobId && w?.status === "working") || workerRunningJobs.has(r.worker) ||
+          (!r.summaryJobId && (Boolean(workerJobQueues.get(r.worker)?.length) || openWorkerJobs(r.worker).length > 0));
+        if (busy()) continue;
+        try {
+          if (!w || w.status === "fired") throw Error("员工已不存在");
+          if ((w.backend ?? "pi") !== r.source || (w.model || null) !== r.previousModel || (w.thinking || null) !== r.previousThinking) {
+            throw Error("员工配置已变化，请重新发起切换");
+          }
+          if (r.backend === "agy") await resolveAgyHireModel(r.model, r.thinking);
+          else await validateCodexSwitch(w,r);
+          if (busy()) continue;
+          const live = recoverWorkerFromRegistrySnapshot(r.worker);
+          if (!live || live.status === "fired" || (live.backend ?? "pi") !== r.source ||
+              (live.model || null) !== r.previousModel || (live.thinking || null) !== r.previousThinking) {
+            throw Error("员工配置已变化，请重新发起切换");
+          }
+          const patch: Partial<Worker> = { backend: r.backend, model: r.model, thinking: r.thinking };
+          if (r.backend === "agy") {
+            if (!live.agyConversationId && !live.agyCwd && live.agySessionInitialized == null) patch.agySessionInitialized = false;
+            assertAgyWorkerBinding({ ...live, ...patch });
+          }
+          if (r.backend !== r.source) {
+            if (!r.summaryJobId) {
+              if (r.source === "agy" ? !assertAgyWorkerBinding(live) : !live.codexThreadId || live.codexThreadInitialized === false) {
+                throw Error("旧后端没有可总结的已建立会话，未切换");
+              }
+              const cwd = live.agyCwd && r.source === "agy" ? live.agyCwd :
+                recentWorkerJobs(live.id,20).find((job: any)=>job.cwd)?.cwd || process.cwd();
+              let summaryJob: any;
+              // A cancelled request cannot start a new handoff turn.
+              updatePendingModelSwitch(getWorkersDir(), r.id, () => {
+                summaryJob = createJob(getWorkersDir(), { kind:"maintenance",worker:live.id,project:"model-switch",task:SWITCH_HANDOFF_TASK,cwd,sessionFile:live.sessionFile });
+                return {summaryJobId:summaryJob.id};
+              });
+              if (summaryJob) {
+                modelHandoffBarriers.set(live.id,summaryJob.id);
+                const deadline = new AbortController();
+                const timer = setTimeout(() => deadline.abort(), 180_000);
+                timer.unref?.();
+                try {
+                  const handle = startWorkerJobQueued({ worker:live,task:SWITCH_HANDOFF_TASK,project:"model-switch",cwd,
+                    signal:deadline.signal }, summaryJob);
+                  void handle.promise.finally(() => clearTimeout(timer)).catch(()=>{});
+                } catch (error) {
+                  clearTimeout(timer);
+                  throw error;
+                }
+              }
+              continue;
+            }
+            const summary = findJob(r.summaryJobId);
+            if (!summary) throw Error("找不到交接任务，未切换");
+            if (!isTerminalJob(summary)) continue;
+            if (summary.status !== "done") throw Error("旧会话未能完成交接，未切换");
+            patch.modelSwitchHandoff = cleanSwitchHandoff(summary.fullOutput || summary.summary);
+            if (!patch.modelSwitchHandoff) throw Error("旧会话没有交接正文，未切换");
+          }
+          updatePendingModelSwitch(getWorkersDir(),r.id,{status:"done",finishedAt:new Date().toISOString()},
+            ()=>updateWorkerConfig(live.id,patch));
+        } catch (e: any) {
+          try { updatePendingModelSwitch(getWorkersDir(),r.id,{status:"failed",error:e.message,finishedAt:new Date().toISOString()}); }
+          catch(error: any) { console.warn("[model-switch]",error.message); }
+        }
+      }
+    } catch(e: any) { console.warn("[model-switch]",e.message); }
+    finally {
+      for (const [workerId,jobId] of modelHandoffBarriers) {
+        if (workerRunningJobs.get(workerId)?.id === jobId) continue;
+        try {
+          if (pendingModelSwitches(getWorkersDir()).some(r=>r.summaryJobId===jobId)) continue;
+          modelHandoffBarriers.delete(workerId);
+          void drainWorkerJobQueue(workerId);
+        } catch (e: any) { console.warn("[model-switch]",e.message); }
+      }
+      modelSwitchDraining = false;
+    }
   }
 
   async function drainWebTalkRequests(ctx?: any) {
@@ -969,13 +1121,14 @@ export default function (pi: ExtensionAPI) {
     webTalkDraining = true;
     try {
       const pending = listPendingWebTalkRequests(getWorkersDir(), { limit: 20 });
-      for (const request of pending) {
+      for (let request of pending) {
         try {
           const claimed = claimWebTalkRequest(getWorkersDir(), {
             requestId: request.id,
             claimedBy: `pi:${process.pid}`,
           });
           if (!claimed) continue;
+          request = claimed; // The pending snapshot may have been edited before claim.
           const workerId = String(request.worker || "").trim();
           const message = String(request.message || "").trim();
           const w = recoverWorkerFromRegistrySnapshot(workerId);
@@ -1039,6 +1192,11 @@ export default function (pi: ExtensionAPI) {
       const pending = listPendingWebTalkJobControlRequests(getWorkersDir(), { limit: 20 });
       for (const request of pending) {
         try {
+          if(request.action==="cancel-queued"){
+            const result=cancelOnlyQueuedJob({jobId:request.jobId,workerId:request.worker,queues:workerJobQueues,readJob,
+              markAborted:markJobAborted,resolveAborted:abortedSpawnResult,refresh:refreshWorkerQueuePositions,actor:request.from});
+            acceptWebTalkJobControlRequest(getWorkersDir(),{requestId:request.id,...result});continue;
+          }
           if (request.action === "cancel") {
             const result = cancelWorkerJob({
               jobId: request.jobId || undefined,
@@ -1058,6 +1216,18 @@ export default function (pi: ExtensionAPI) {
                 message: result.message,
               });
             }
+            continue;
+          }
+
+          if (request.action === "steer") {
+            const result = promoteQueuedJobToSteer({
+              jobId: request.jobId, workerId: request.worker, queues: workerJobQueues,
+              readJob, updateJob, appendJobEvent, refresh: refreshWorkerQueuePositions,
+              flush: flushQueuedWorkerSteers,
+              drain: (workerId: string) => { void drainWorkerJobQueue(workerId); },
+              actor: request.from || "web",
+            });
+            acceptWebTalkJobControlRequest(getWorkersDir(), { requestId: request.id, ...result });
             continue;
           }
 
@@ -1283,24 +1453,72 @@ export default function (pi: ExtensionAPI) {
     lastSessionCtx = ctx;
     if (!initialized) {
       init(ctx.cwd);
-      initialized = true;
+      const entries = ctx.sessionManager.getEntries();
+      mainSessionEntries = entries;
+      restoreFromEntries(entries);
+      const codexRecovery = await findActiveCodexJobRecoveries({
+        workers: [...workers.values()], workersDir: getWorkersDir(),
+      });
+      const preserveJobIds = codexRecovery.plans.flatMap((plan: any) => [
+        plan.job.id, ...plan.deliveredSteers.map((job: any) => job.id), ...plan.queued.map((job: any) => job.id),
+      ]);
       const recovery = recoverOpenJobsOnStartup(
         getWorkersDir(),
         "previous Pi process exited before this in-process job completed",
+        { preserveJobIds },
       );
+      if (recovery.corruptJobs.length > 0) {
+        ctx.ui?.notify?.(`跳过 ${recovery.corruptJobs.length} 个损坏的历史 job；原文件保留，正常员工可继续接收消息`, "warning");
+      }
       if (recovery.stale > 0) {
         ctx.ui?.notify?.(`已将 ${recovery.stale} 个无新鲜 heartbeat 的遗留员工 job 标记为 stale`, "info");
       }
       if (recovery.recovered > 0) {
         ctx.ui?.notify?.(`保留 ${recovery.recovered} 个仍有新鲜 heartbeat 的员工 job 为 orphan-running`, "info");
       }
+      for (const plan of codexRecovery.plans) {
+        const worker = plan.worker as Worker;
+        for (const delivered of plan.deliveredSteers) {
+          const summary = `Steer confirmed in existing active turn ${plan.turnId}`;
+          const acknowledged = updateJob(delivered, {
+            status: "done", finishedAt: new Date().toISOString(), error: "",
+            summary, fullOutput: summary, codexThreadId: plan.threadId, codexTurnId: plan.turnId,
+            recoveryState: "steer-delivery-confirmed",
+          });
+          appendJobEvent(acknowledged, { type: "recovered", message: summary });
+        }
+        const job = updateJob(plan.job, {
+          status: "running", finishedAt: undefined, error: "",
+          codexThreadId: plan.threadId, codexTurnId: plan.turnId,
+          recoveryState: "codex-active-reattached", recoveredAt: new Date().toISOString(),
+        });
+        appendJobEvent(job, {
+          type: "recovered", threadId: plan.threadId, turnId: plan.turnId,
+          message: "Reattached to the actual active Codex turn without submitting new input",
+        });
+        worker.codexActiveTurnId = plan.turnId;
+        const handle = startWorkerJobQueued({
+          worker, task: job.task, project: job.project || "talk", cwd: job.cwd,
+          resumeActiveTurnId: plan.turnId, recoveredOutput: plan.output,
+        }, job, event => queueTalkLive(worker.id, job, event));
+        void handle.promise.finally(() => flushTalkLive(job.id)).catch(() => {});
+        for (const queued of plan.queued) {
+          const attachments = materializeTalkAttachments(getWorkersDir(), queued.attachments || [], { requestId: queued.id });
+          const queuedHandle = startWorkerJobQueued({
+            worker, task: queued.task, project: queued.project || "talk", cwd: queued.cwd,
+            deliveryMode: queued.deliveryMode, attachments, attachmentMentions: queued.attachmentMentions || [],
+          }, queued, event => queueTalkLive(worker.id, queued, event));
+          void queuedHandle.promise.finally(() => flushTalkLive(queued.id)).catch(() => {});
+        }
+      }
+      if (codexRecovery.plans.length) ctx.ui?.notify?.(`已重新接管 ${codexRecovery.plans.length} 个仍在运行的 Codex 员工会话`, "info");
+      for (const error of codexRecovery.errors) ctx.ui?.notify?.(`Codex 接管检查：${error.worker || "后台"} ${error.error}`, "warning");
+      initialized = true;
+        fs.writeFileSync(path.join(getWorkersDir(), 'queue-steer-runtime.json'), JSON.stringify({ pid: process.pid, supported: true, queueControlV1:true }));
     }
     ensureWebTalkPoller(ctx);
     ensureMainAgentTalkPoller(ctx);
     ensureWorkerTaskPoller(ctx);
-    const entries = ctx.sessionManager.getEntries();
-    mainSessionEntries = entries;
-    restoreFromEntries(entries);
   });
 
   pi.on("session_shutdown", async () => {
@@ -1348,12 +1566,12 @@ export default function (pi: ExtensionAPI) {
       model: Type.Optional(Type.String({ description: "指定模型（覆盖 profile 的默认值）" })),
       thinking: Type.Optional(
         StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const, {
-          description: "思考深度（覆盖 profile 的默认值）。max/ultra 仅适用于 Codex 后端；ultra 还会允许 Codex 自动委派子任务。",
+          description: "思考深度（覆盖 profile 的默认值）。AGY 按当前模型目录选择思考深度；Codex ultra 允许自动委派子任务。",
         }),
       ),
       backend: Type.Optional(
-        StringEnum(["pi", "codex", "claude", "kimi"] as const, {
-          description: "员工后端。pi=当前 Pi CLI 子进程；codex=本机 Codex app-server thread；claude=本机 Claude Code CLI session；kimi=本机 Kimi Code CLI session。",
+        StringEnum(["pi", "codex", "claude", "kimi", "zcode", "agy"] as const, {
+          description: "员工后端。pi=当前 Pi CLI 子进程；codex=本机 Codex app-server thread；claude=本机 Claude Code CLI session；kimi=本机 Kimi Code CLI session；zcode=原生 ZCode CLI session；agy=原生 Antigravity CLI 持久会话。",
           default: "pi",
         }),
       ),
@@ -1381,6 +1599,9 @@ export default function (pi: ExtensionAPI) {
       claudeDisallowedTools: Type.Optional(Type.String({ description: "Claude Code --disallowedTools，逗号或空格分隔。" })),
       claudeBare: Type.Optional(Type.Boolean({ description: "是否启用 Claude --bare。默认 false，通常不建议开启以免绕过本机定制配置。", default: false })),
       kimiCommand: Type.Optional(Type.String({ description: "Kimi Code CLI 命令，默认优先使用 ~/.kimi-code/bin/kimi，否则 kimi。" })),
+      zcodeCommand: Type.Optional(Type.String({ description: "覆盖私有 runtime 中的 ZCode CLI 命令。" })),
+      zcodeConfigFile: Type.Optional(Type.String({ description: "ZCode 私有 runtime JSON 路径，含原生 CLI 启动参数和 provider 配置文件路径。" })),
+      collaboration: Type.Optional(Type.Boolean({ description: "默认与已有本机正式员工双向授权站内信和派活；仅当用户明确要求隔离时传 false。" })),
     }),
     async execute(_tcid, params) {
       try {
@@ -1402,12 +1623,26 @@ export default function (pi: ExtensionAPI) {
         }
 
         const backend = params.backend ?? "pi";
+        if (backend === "zcode") {
+          const runtime = readZcodeRuntime(getWorkersDir(), params.zcodeConfigFile);
+          if (model && model !== runtime.model) throw new Error("ZCode model 必须与原生 runtime 配置一致");
+          if (thinking && thinking !== runtime.thinking) throw new Error("ZCode thinking 必须与原生 runtime 配置一致");
+          model = runtime.model;
+          thinking = runtime.thinking;
+        }
         assertWorkerThinkingSupported(backend, thinking);
         if (backend === "codex") {
           model = normalizeCodexModel(model);
         }
-        if ((backend === "codex" || backend === "claude" || backend === "kimi") && workers.has(params.name) && workers.get(params.name)?.status !== "fired") {
+        if (backend !== "pi" && workers.has(params.name) && workers.get(params.name)?.status !== "fired") {
           throw new Error(`员工 "${params.name}" 已存在`);
+        }
+
+        const agyOptions = backend === "agy" ? { agySessionInitialized: false } : {};
+        if (backend === "agy") {
+          const agy = await resolveAgyHireModel(model, thinking);
+          model = agy.model;
+          thinking = agy.thinking as typeof thinking;
         }
 
         let codexOptions: any = {};
@@ -1471,7 +1706,27 @@ export default function (pi: ExtensionAPI) {
           };
         }
 
-        const w = hire(params.name, params.role as WorkerRole, model, thinking, { displayName: params.displayName, backend, ...codexOptions, ...claudeOptions, ...kimiOptions });
+        let zcodeOptions: any = {};
+        if (backend === "zcode") {
+          zcodeOptions = {
+            backend: "zcode",
+            zcodeSessionInitialized: false,
+            zcodeCwd: process.cwd(),
+            zcodeCommand: params.zcodeCommand,
+            zcodeConfigFile: params.zcodeConfigFile,
+          };
+        }
+
+        const w = hire(params.name, params.role as WorkerRole, model, thinking, { displayName: params.displayName, backend, ...codexOptions, ...claudeOptions, ...kimiOptions, ...zcodeOptions, ...agyOptions });
+        let collaboration;
+        let collaborationError;
+        if (params.collaboration !== false) {
+          try {
+            collaboration = grantNewHireCollaboration(getWorkersDir(), { workerId: w.id, workers: workers.values(), actor: "主agent" });
+          } catch (error: any) {
+            collaborationError = error.message;
+          }
+        }
         const cfgLines: string[] = [
           `🎉 **${w.id}** 已入职！`,
           `- 职位: ${w.role}`,
@@ -1485,15 +1740,20 @@ export default function (pi: ExtensionAPI) {
         if (w.claudeSessionId) cfgLines.push(`- Claude session: ${w.claudeSessionId}`);
         if (w.claudeCommand) cfgLines.push(`- Claude command: ${w.claudeCommand}`);
         if (w.claudePermissionMode) cfgLines.push(`- Claude permission: ${w.claudePermissionMode}`);
+        if (w.zcodeSessionId) cfgLines.push(`- ZCode session: ${w.zcodeSessionId}`);
         if (w.kimiSessionId) cfgLines.push(`- Kimi session: ${w.kimiSessionId}`);
         if (w.kimiCommand) cfgLines.push(`- Kimi command: ${w.kimiCommand}`);
+        if (w.backend === "agy") cfgLines.push("- AGY 会话：首次派活后绑定，之后续回原会话");
+        if (collaboration) cfgLines.push(`- 已可与 ${collaboration.peers} 名已有本机正式员工双向发站内信和派活`);
+        if (collaborationError) cfgLines.push(`- 已入职，但协作授权没有确认完成：${collaborationError}`);
+        if (params.collaboration === false) cfgLines.push("- 未开启默认协作授权");
         cfgLines.push(`- 状态: 待命中`);
         cfgLines.push(``);
         cfgLines.push(`现在可以用「派活」给 ${w.id} 分配任务。`);
 
         return {
           content: [{ type: "text", text: cfgLines.join("\n") }],
-          details: { worker: { id: w.id, role: w.role, backend: w.backend, model: w.model, thinking: w.thinking, hired: w.hired, codexThreadId: w.codexThreadId, codexServerUrl: w.codexServerUrl, claudeSessionId: w.claudeSessionId, claudeCwd: w.claudeCwd, kimiSessionId: w.kimiSessionId, kimiCwd: w.kimiCwd } },
+          details: { worker: { id: w.id, role: w.role, backend: w.backend, model: w.model, thinking: w.thinking, hired: w.hired, codexThreadId: w.codexThreadId, codexServerUrl: w.codexServerUrl, claudeSessionId: w.claudeSessionId, claudeCwd: w.claudeCwd, kimiSessionId: w.kimiSessionId, kimiCwd: w.kimiCwd, zcodeSessionId: w.zcodeSessionId, zcodeCwd: w.zcodeCwd } },
         };
       } catch (e: any) {
         return {
@@ -1663,6 +1923,11 @@ export default function (pi: ExtensionAPI) {
         const w = workers.get(params.name);
         if (!w) return { content: [{ type: "text", text: `❌ 员工 "${params.name}" 不存在` }], isError: true, details: {} };
 
+        if (w.backend === "agy" && ((params.model && params.model !== w.model) ||
+            (params.thinking !== undefined && params.thinking !== w.thinking))) {
+          throw new Error("AGY 正式员工当前只支持按招募档位运行，暂不支持修改已绑定的模型或思考深度。");
+        }
+
         const changes: string[] = [];
 
         if (params.newRole && params.newRole !== w.role) {
@@ -1702,6 +1967,30 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════════════════════
   // factory_worker_config — 员工运行配置
   // ═══════════════════════════════════════════════════════
+  pi.registerTool({
+    name: "factory_worker_model_switch",
+    label: "切换员工模型",
+    description: "主工厂 Agent 按用户授权提交员工模型切换。等待空闲，不中断当前工作。跨后端需提供经过确认的交接内容；返回请求 ID，可查询状态。",
+    parameters: Type.Object({
+      requestId: Type.Optional(Type.String({description:"只查询已有请求，不发起切换"})),
+      cancel: Type.Optional(Type.Boolean({description:"取消 requestId 对应的尚未生效切换"})),
+      worker: Type.Optional(Type.String()),
+      backend: Type.Optional(StringEnum(["codex","agy"] as const)),
+      model: Type.Optional(Type.String()),
+      thinking: Type.Optional(Type.String()),
+    }),
+    async execute(_tcid, params) {
+      try {
+        const result = params.requestId ? (params.cancel ? cancelModelSwitch(getWorkersDir(),params.requestId) : readModelSwitch(getWorkersDir(), params.requestId)) :
+          requestModelSwitch(getWorkersDir(), recoverWorkerFromRegistrySnapshot(params.worker || ""), params);
+        if (!result) throw Error("未找到请求");
+        const { handoff, ...publicResult } = result;
+        return { content:[{type:"text",text:JSON.stringify(publicResult)}],details:publicResult };
+      } catch(e: any) {
+        return { isError:true,content:[{type:"text",text:e.message}],details:{} };
+      }
+    },
+  });
   pi.registerTool({
     name: "factory_worker_config",
     label: "员工配置",
@@ -1747,9 +2036,14 @@ export default function (pi: ExtensionAPI) {
       claudeDisallowedTools: Type.Optional(Type.String({ description: "Claude Code --disallowedTools，逗号或空格分隔。" })),
       claudeBare: Type.Optional(Type.Boolean({ description: "是否启用 Claude --bare。" })),
       kimiSessionId: Type.Optional(Type.String({ description: "Kimi Code session id。谨慎修改；用于把员工重新指向已有 Kimi session。" })),
+      zcodeSessionId: Type.Optional(Type.String({ description: "ZCode session id。谨慎修改；用于把员工重新指向已有 ZCode session。" })),
       kimiSessionInitialized: Type.Optional(Type.Boolean({ description: "Kimi session 是否已经初始化；已存在的 session 应设为 true。" })),
+      zcodeSessionInitialized: Type.Optional(Type.Boolean({ description: "ZCode session 是否已经初始化；已存在的 session 应设为 true。" })),
       kimiCwd: Type.Optional(Type.String({ description: "Kimi session 绑定的工作目录；默认第一次任务所在目录。" })),
+      zcodeCwd: Type.Optional(Type.String({ description: "ZCode session 绑定的工作目录；默认第一次任务所在目录。" })),
       kimiCommand: Type.Optional(Type.String({ description: "Kimi Code CLI 命令，默认 ~/.kimi-code/bin/kimi 或 kimi。" })),
+      zcodeCommand: Type.Optional(Type.String({ description: "覆盖私有 runtime 中的 ZCode CLI 命令。" })),
+      zcodeConfigFile: Type.Optional(Type.String({ description: "ZCode 私有 runtime JSON 路径，含原生 CLI 启动参数和 provider 配置文件路径。" })),
     }),
     async execute(_tcid, params) {
       try {
@@ -1757,6 +2051,11 @@ export default function (pi: ExtensionAPI) {
         if (!workerName) return { content: [{ type: "text", text: "❌ 缺少员工姓名：请传 name 或 workerId" }], isError: true, details: {} };
         const w = workers.get(workerName);
         if (!w) return { content: [{ type: "text", text: `❌ 员工 "${workerName}" 不存在` }], isError: true, details: {} };
+
+        if (w.backend === "agy" && ((params.model && params.model !== w.model) ||
+            (params.thinking !== undefined && params.thinking !== w.thinking))) {
+          throw new Error("AGY 正式员工当前只支持按招募档位运行，暂不支持修改已绑定的模型或思考深度。");
+        }
 
         const patch: Partial<Worker> = {};
         const changes: string[] = [];
@@ -1867,6 +2166,33 @@ export default function (pi: ExtensionAPI) {
           patch.kimiCommand = params.kimiCommand || undefined;
           changes.push(`Kimi command: ${w.kimiCommand || "~/.kimi-code/bin/kimi"} → ${patch.kimiCommand || "~/.kimi-code/bin/kimi"}`);
         }
+        if (params.zcodeSessionId !== undefined) {
+          if ((w.backend ?? "pi") !== "zcode") throw new Error("zcodeSessionId 只适用于 ZCode 员工");
+          patch.zcodeSessionId = params.zcodeSessionId || null;
+          patch.zcodeSessionInitialized = Boolean(params.zcodeSessionInitialized);
+          changes.push(`ZCode session: ${w.zcodeSessionId || "—"} → ${patch.zcodeSessionId || "—"}`);
+        }
+        if (params.zcodeSessionInitialized !== undefined && params.zcodeSessionId === undefined) {
+          if ((w.backend ?? "pi") !== "zcode") throw new Error("zcodeSessionInitialized 只适用于 ZCode 员工");
+          patch.zcodeSessionInitialized = params.zcodeSessionInitialized;
+          changes.push(`ZCode initialized: ${w.zcodeSessionInitialized ? "true" : "false"} → ${patch.zcodeSessionInitialized ? "true" : "false"}`);
+        }
+        if (params.zcodeCwd !== undefined) {
+          if ((w.backend ?? "pi") !== "zcode") throw new Error("zcodeCwd 只适用于 ZCode 员工");
+          patch.zcodeCwd = params.zcodeCwd || null;
+          changes.push(`ZCode cwd: ${w.zcodeCwd || "—"} → ${patch.zcodeCwd || "—"}`);
+        }
+        if (params.zcodeCommand !== undefined) {
+          if ((w.backend ?? "pi") !== "zcode") throw new Error("zcodeCommand 只适用于 ZCode 员工");
+          patch.zcodeCommand = params.zcodeCommand || undefined;
+          changes.push(`ZCode command: ${w.zcodeCommand || "runtime.command"} → ${patch.zcodeCommand || "runtime.command"}`);
+        }
+        if (params.zcodeConfigFile !== undefined) {
+          if ((w.backend ?? "pi") !== "zcode") throw new Error("zcodeConfigFile 只适用于 ZCode 员工");
+          patch.zcodeConfigFile = params.zcodeConfigFile || undefined;
+          changes.push("ZCode runtime configuration updated");
+        }
+
 
         if (changes.length === 0) {
           return { content: [{ type: "text", text: "未做任何变更。" }], details: { worker: w.id } };
@@ -2593,7 +2919,7 @@ export default function (pi: ExtensionAPI) {
       mode === "steer" ? "steer" :
       mode === "queue" ? "queue" :
       busy ? "queue" : "message";
-    const steerInline = deliveryMode === "steer" && canSteerActiveCodexTurn(worker);
+    const steerInline = deliveryMode === "steer" && canSteerActiveTurn(worker);
 
     const job = createJob(getWorkersDir(), {
       kind,
@@ -2618,7 +2944,7 @@ export default function (pi: ExtensionAPI) {
     });
     appendJobEvent(job, {
       type: "delivery",
-      text: steerInline ? `codex steer injected into active turn ${worker.codexActiveTurnId}` : busy ? `${deliveryMode} queued behind ${job.queuedBehind || "current job"}` : `${deliveryMode} starts immediately`,
+      text: steerInline ? "routing steer to active session; delivery not yet confirmed" : busy ? `${deliveryMode} queued behind ${job.queuedBehind || "current job"}` : `${deliveryMode} starts immediately`,
     });
     if (sourceMessageId) {
       appendJobEvent(job, { type: "message_wake", messageId: sourceMessageId, text: `wake from message ${sourceMessageId}` });
@@ -2634,10 +2960,6 @@ export default function (pi: ExtensionAPI) {
         text: `assigned by ${assignedBy || "unknown"}${sourceTaskRequestId ? ` via ${sourceTaskRequestId}` : ""}`,
       });
     }
-    if (deliveryMode === "steer" && runningJob) {
-      appendJobEvent(runningJob, { type: "steer", text: task, queuedJobId: job.id, sourceMessageId });
-    }
-
     worker.status = "working";
     const handle = startWorkerJobQueued(
       { worker, task, project, cwd, signal: undefined as any, deliveryMode },
@@ -2785,7 +3107,7 @@ export default function (pi: ExtensionAPI) {
     const busy = openBefore.length > 0;
     const deliveryMode: TalkDeliveryMode = requestedMode ?? (busy ? "queue" : "message");
     const runningJob = openBefore.find((candidate: any) => candidate.status === "running") ?? openBefore[0];
-    const steerInline = deliveryMode === "steer" && canSteerActiveCodexTurn(w);
+    const steerInline = deliveryMode === "steer" && canSteerActiveTurn(w);
     const attachments = options.attachments || [];
     const attachmentMentions = options.attachmentMentions || [];
     assertTalkImageBackendSupported(w.backend ?? "pi", attachments);
@@ -2807,18 +3129,8 @@ export default function (pi: ExtensionAPI) {
     });
     appendJobEvent(job, {
       type: "delivery",
-      text: steerInline ? `codex steer injected into active turn ${w.codexActiveTurnId}` : busy ? `${deliveryMode} queued behind ${job.queuedBehind || "current job"}` : `${deliveryMode} starts immediately`,
+      text: steerInline ? "routing steer to active session; delivery not yet confirmed" : busy ? `${deliveryMode} queued behind ${job.queuedBehind || "current job"}` : `${deliveryMode} starts immediately`,
     });
-    if (deliveryMode === "steer" && runningJob) {
-      appendJobEvent(runningJob, {
-        type: "steer",
-        text: msg,
-        queuedJobId: job.id,
-        attachmentIds: attachments.map((attachment) => attachment.id),
-        attachmentMentions,
-      });
-    }
-
     const attachToCurrentTalk = options.attach !== false;
     const notifyConsole = options.notify !== false;
     if (attachToCurrentTalk) activeTalkJobId = runningJob?.status === "running" ? runningJob.id : job.id;
@@ -2826,7 +3138,7 @@ export default function (pi: ExtensionAPI) {
     const placement = !busy
       ? "马上开始"
       : steerInline
-        ? "Codex 后端：已插入当前 active turn"
+        ? "正在向运行中的会话投递，等待回执"
       : deliveryMode === "steer"
         ? `steer 已记录，会排在当前运行 job 后面`
         : `已排队，前面还有 ${openBefore.length} 个未完成 job`;
@@ -3643,8 +3955,8 @@ export default function (pi: ExtensionAPI) {
       name: Type.Optional(Type.String({ description: "profile 名称，如 codex-coder" })),
       description: Type.Optional(Type.String({ description: "profile 描述" })),
       backend: Type.Optional(
-        StringEnum(["pi", "codex", "claude"] as const, {
-          description: "后端：pi=临时 Pi session，codex=临时 Codex app-server thread，claude=临时 Claude Code CLI session",
+        StringEnum(["pi", "codex", "claude", "kimi", "zcode", "agy"] as const, {
+          description: "后端：pi=临时 Pi session，codex=临时 Codex app-server thread，claude=临时 Claude Code CLI session，kimi=临时 Kimi CLI session，zcode=原生 ZCode CLI session，agy=原生 Antigravity CLI",
           default: "pi",
         }),
       ),
@@ -3667,6 +3979,7 @@ export default function (pi: ExtensionAPI) {
           description: "Codex 沙箱；全权限外包使用 danger-full-access",
         }),
       ),
+      zcodeConfigFile: Type.Optional(Type.String({ description: "ZCode 私有 runtime 配置路径；模型/思考深度必须与原生配置一致。" })),
       claudeCommand: Type.Optional(Type.String({ description: "Claude Code CLI 命令，默认 claude" })),
       claudePermissionMode: Type.Optional(
         StringEnum(["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"] as const, {
@@ -3697,6 +4010,7 @@ export default function (pi: ExtensionAPI) {
             codexServerUrl: params.codexServerUrl,
             codexApprovalPolicy: params.codexApprovalPolicy,
             codexSandbox: params.codexSandbox,
+            zcodeConfigFile: params.zcodeConfigFile,
             claudeCommand: params.claudeCommand,
             claudePermissionMode: params.claudePermissionMode,
             claudeTools: params.claudeTools,
@@ -3813,6 +4127,7 @@ export default function (pi: ExtensionAPI) {
     async execute(_tcid, params) {
       try {
         const runs = listOutsourceRuns(getWorkersDir(), {
+          includeEvents: false,
           runId: params.runId,
           groupId: params.groupId,
           profile: params.profile,

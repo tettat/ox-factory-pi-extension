@@ -23,10 +23,10 @@ export async function runDesktopAgent({configFile,stateDir,signal,onStatus=()=>{
     while(!signal?.aborted){
       try{
         const l=config();if(!l?.enabled)throw Error();
-        const c=readJson(l.connectorConfig,null);validateHubUrl(c.hub,c.allowInsecureLoopback);
+        const c=readJson(l.connectorConfig,null);validateHubUrl(c.hub,c.allowInsecureLoopback,c.allowInsecureLanOrigin);
         const r=await fetch(c.hub+'/connector/desktop-ticket',{method:'POST',headers:{authorization:'Bearer '+c.credential,'content-type':'application/json'},body:'{}',redirect:'error',signal:AbortSignal.timeout(12000)});
         if(!r.ok)throw Error('DESKTOP_TICKET_HTTP_'+r.status);
-        const t=await r.json(),u=new URL(t.relay);validateHubUrl(u.origin,c.allowInsecureLoopback);u.protocol=u.protocol==='https:'?'wss:':'ws:';u.pathname='/desktop';
+        const t=await r.json(),u=new URL(t.relay);validateHubUrl(u.origin,c.allowInsecureLoopback,c.allowInsecureLanOrigin);u.protocol=u.protocol==='https:'?'wss:':'ws:';u.pathname='/desktop';
         socket=new WebSocket(u,[DESKTOP_PROTOCOL,'t.'+t.ticket],{maxPayload:65572,handshakeTimeout:15000,perMessageDeflate:false});
         const ws=socket;let last=Date.now(),ready=false;
         const send=m=>{if(ws.readyState===1)ws.send(JSON.stringify(m));};

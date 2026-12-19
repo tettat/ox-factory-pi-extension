@@ -15,13 +15,18 @@ import {
   normalizeCodexModel,
 } from "./codex-backend.mjs";
 import { runClaudeWorkerStreaming } from "./claude-backend.mjs";
+import { runZcodeWorkerStreaming } from "./zcode-backend.mjs";
 import { runKimiWorkerStreaming } from "./kimi-backend.mjs";
+import { runAgyOutsource } from "./agy-backend.mjs";
+import { ASTRA63_RUNTIME, runAstra63Cli } from "./outsource-codex-astra63.mjs";
+import accounts from "./codex-account-route.cjs";
+import { outsourceAccount, verifyOutsourceAccount } from "./outsource-codex-account.mjs";
 
 const DEFAULT_OUTSOURCE_SYSTEM_PROMPT = [
   "你是牛马工厂临时外包 agent。",
   "你没有长期身份、长期记忆、员工姓名或工厂社交关系，只执行当前任务。",
   "不要声称自己是某个牛马工厂员工；只根据任务、工作目录和显式可用工具工作。",
-  "完成后请给出：完成情况、文件变更、验证结果、风险/后续建议。",
+  "直接回答任务；仅按明确要求或实际需要说明验证、改动和风险，不套固定汇报模板。",
 ].join("\n");
 
 export function getPiInvocation(args, options = {}) {
@@ -63,14 +68,17 @@ function numberValue(...values) {
   return 0;
 }
 
-function addUsage(result, usage = {}) {
+export function addUsage(result, usage = {}) {
   const inputTokens = numberValue(usage.inputTokens, usage.input_tokens, usage.input, usage.promptTokens, usage.prompt_tokens);
-  const cachedInputTokens = numberValue(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input, usage.cached);
+  const cachedInputTokens = Math.max(numberValue(usage.cacheRead) + numberValue(usage.cacheWrite),
+    numberValue(usage.cachedInputTokens, usage.cached_input_tokens, usage.cachedInput, usage.cached_input, usage.cached));
   const outputTokens = numberValue(usage.outputTokens, usage.output_tokens, usage.output, usage.completionTokens, usage.completion_tokens);
-  const reasoningOutputTokens = numberValue(usage.reasoningOutputTokens, usage.reasoning_output_tokens, usage.reasoningOutput, usage.reasoning_output);
-  const totalTokens = numberValue(usage.totalTokens, usage.total_tokens, usage.total) || inputTokens + outputTokens;
+  const reasoningOutputTokens = numberValue(usage.reasoningOutputTokens, usage.reasoning_output_tokens, usage.reasoningOutput, usage.reasoning_output, usage.reasoning);
+  const totalTokens = numberValue(usage.totalTokens, usage.total_tokens, usage.total) || inputTokens + cachedInputTokens + outputTokens;
   result.inputTokens += inputTokens;
   result.cachedInputTokens += cachedInputTokens;
+  result.cacheReadTokens = (result.cacheReadTokens || 0) + numberValue(usage.cacheReadTokens, usage.cacheRead);
+  result.cacheWriteTokens = (result.cacheWriteTokens || 0) + numberValue(usage.cacheWriteTokens, usage.cacheWrite);
   result.outputTokens += outputTokens;
   result.reasoningOutputTokens += reasoningOutputTokens;
   result.totalTokens += totalTokens;
@@ -198,6 +206,7 @@ export async function runOutsourcePiStreaming({ profile = {}, task = "", cwd, wo
           const msg = event.message;
           result.turns++;
           addUsage(result, msg.usage || {});
+          onEvent({type:'usage',cacheReadTokens:result.cacheReadTokens,cacheWriteTokens:result.cacheWriteTokens,tokenUsageSchema:'pi-exclusive-v1',inputTokens:result.inputTokens,cachedInputTokens:result.cachedInputTokens,outputTokens:result.outputTokens,reasoningOutputTokens:result.reasoningOutputTokens,totalTokens:result.totalTokens});
           if (msg.model) result.model = msg.model;
           if (msg.stopReason) result.stopReason = msg.stopReason;
           if (msg.errorMessage) result.errorMessage = msg.errorMessage;
@@ -256,6 +265,7 @@ export async function runOutsourcePiStreaming({ profile = {}, task = "", cwd, wo
 }
 
 export async function runOutsourceCodexStreaming({ profile = {}, task = "", cwd, workersDir, signal } = {}, onEvent = () => {}) {
+  if (profile.codexRuntime === ASTRA63_RUNTIME) return runAstra63Cli({profile,task,cwd,signal,workersDir,systemPrompt:profile.systemPrompt || DEFAULT_OUTSOURCE_SYSTEM_PROMPT},onEvent);
   const worker = {
     id: `outsource-${profile.name || "agent"}`,
     role: "programmer",
@@ -266,8 +276,7 @@ export async function runOutsourceCodexStreaming({ profile = {}, task = "", cwd,
     codexApprovalPolicy: profile.codexApprovalPolicy || "never",
     codexSandbox: profile.codexSandbox || "workspace-write",
   };
-  const url = getCodexServerUrl(worker);
-  const client = new CodexAppServerClient(url);
+  let client;
   const result = emptyResult(worker);
   const tokenUsageTracker = createCodexTokenUsageTracker();
   let threadId = "";
@@ -278,9 +287,20 @@ export async function runOutsourceCodexStreaming({ profile = {}, task = "", cwd,
   });
 
   try {
+    const account = outsourceAccount(workersDir, profile);
+    const url = account && account.target !== "factory"
+      ? "codex-account:" + account.target : getCodexServerUrl(worker);
+    client = new CodexAppServerClient(url);
     await ensureCodexAppServer(url, { workersDir: workersDir || process.cwd() });
     await client.connect();
     await client.initialize();
+    if (account) {
+      // Named gateways already validated account/read during initialize().
+      const identity = client.accountIdentity ||
+        accounts.identityKey((await client.request("account/read", {refreshToken:false})).account);
+      verifyOutsourceAccount(account, identity, onEvent);
+    }
+    if (signal?.aborted) throw Error("Cancelled");
     const startThread = await client.request("thread/start", {
       cwd: cwd || process.cwd(),
       approvalPolicy: worker.codexApprovalPolicy,
@@ -397,7 +417,7 @@ export async function runOutsourceCodexStreaming({ profile = {}, task = "", cwd,
       codexThreadId: result.codexThreadId, codexTurnId: result.codexTurnId });
     return result;
   } finally {
-    client.close();
+    client?.close();
   }
 }
 
@@ -452,11 +472,37 @@ export async function runOutsourceKimiStreaming({ profile = {}, task = "", proje
   }, onEvent);
 }
 
+export function buildOutsourceZcodeWorker(profile = {}) {
+  return {
+    id: `outsource-${profile.name || "agent"}`,
+    role: "programmer",
+    backend: "zcode",
+    model: profile.model || "",
+    thinking: profile.thinking,
+    zcodeConfigFile: profile.zcodeConfigFile,
+    zcodeSessionInitialized: false,
+  };
+}
+
+export async function runOutsourceZcodeStreaming({ profile = {}, task = "", project = "", cwd, workersDir, signal } = {}, onEvent = () => {}) {
+  return runZcodeWorkerStreaming({
+    worker: buildOutsourceZcodeWorker(profile),
+    task, project, cwd, workersDir: workersDir || process.cwd(), signal,
+    additionalContext: "",
+    systemPromptOverride: String(profile.systemPrompt || DEFAULT_OUTSOURCE_SYSTEM_PROMPT),
+  }, onEvent);
+}
+
 export async function runOutsourceAgentStreaming(options = {}, onEvent = () => {}) {
   const profile = options.profile || {};
   const backend = String(profile.backend || "pi").toLowerCase();
   if (backend === "codex") return runOutsourceCodexStreaming(options, onEvent);
   if (backend === "claude") return runOutsourceClaudeStreaming(options, onEvent);
+  if (backend === "zcode") return runOutsourceZcodeStreaming(options, onEvent);
   if (backend === "kimi") return runOutsourceKimiStreaming(options, onEvent);
+  if (backend === "agy") return runAgyOutsource({
+    ...options, task: options.agyResume ? options.task :
+      String(profile.systemPrompt || DEFAULT_OUTSOURCE_SYSTEM_PROMPT) + "\n\nTask:\n" + String(options.task || ""),
+  }, onEvent);
   return runOutsourcePiStreaming(options, onEvent);
 }

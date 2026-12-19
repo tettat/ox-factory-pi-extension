@@ -221,6 +221,9 @@ function hasNonZeroTokenUsage(usage) {
   );
 }
 
+// New employee bindings can use an explicit locally registered account alias.
+// Existing ws:// bindings (including all current running employees) are unchanged.
+import accountRoute from './codex-account-route.cjs';
 export function getCodexServerUrl(worker = {}) {
   return worker.codexServerUrl || process.env.OX_CODEX_APP_SERVER_URL || DEFAULT_CODEX_SERVER_URL;
 }
@@ -371,6 +374,7 @@ function shouldAutoStart(url) {
 }
 
 export async function ensureCodexAppServer(url, { workersDir = process.cwd(), timeoutMs = 10000 } = {}) {
+  if(accountRoute.alias(url))return {started:false,url}; // The authenticated account service is operator-owned, not auto-launched on a default login.
   if (await isReady(url)) return { started: false, url };
   if (!shouldAutoStart(url)) {
     throw new Error(`Codex app-server is not reachable at ${url}`);
@@ -406,8 +410,9 @@ export async function ensureCodexAppServer(url, { workersDir = process.cwd(), ti
 }
 
 export class CodexAppServerClient {
-  constructor(url) {
+  constructor(url, {profileHome} = {}) {
     this.url = url;
+    this.profileHome = profileHome;
     this.nextId = 1;
     this.pending = new Map();
     this.notificationHandlers = new Set();
@@ -425,7 +430,9 @@ export class CodexAppServerClient {
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
 
-    this.ws = new WebSocket(this.url);
+    const account=accountRoute.alias(this.url);
+    if(account){let route;try{route=accountRoute.socket(account,this.profileHome);}catch{throw new Error('未连接指定 Codex 账号；请在本机启动该账号，不会改走其他账号。');}this.ws=route.ws;this.accountIdentity=route.identity;}
+    else this.ws = new WebSocket(this.url);
     this.ws.onmessage = (event) => this.#handleMessage(event.data);
 
     await new Promise((resolve, reject) => {
@@ -452,6 +459,7 @@ export class CodexAppServerClient {
       capabilities: { experimentalApi: true },
     });
     this.notify("initialized");
+    if(this.accountIdentity){const r=await this.request("account/read",{refreshToken:false});if(accountRoute.identityKey(r?.account)!==this.accountIdentity){this.close();throw new Error("Codex 登录与该员工绑定的账号不一致，未启动任务");}}
     return result;
   }
 
@@ -459,9 +467,12 @@ export class CodexAppServerClient {
     this.ws?.send(JSON.stringify({ method, params }));
   }
 
-  request(method, params, timeoutMs = 30000) {
+  async request(method, params, timeoutMs = 30000) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error(`Codex app-server connection is not open: ${method}`);
+    }
     const id = this.nextId++;
-    this.ws.send(JSON.stringify({ id, method, params }));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -477,6 +488,13 @@ export class CodexAppServerClient {
           reject(error);
         },
       });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(error);
+      }
     });
   }
 
@@ -585,6 +603,8 @@ async function ensureThread(client, { worker, cwd, agentDef, workersDir, onWorke
   try {
     const resume = await client.request("thread/resume", {
       threadId: boundThreadId,
+      // We only need the binding here. Large histories can exceed the WebSocket payload limit.
+      excludeTurns: true,
       cwd: cwd || process.cwd(),
       approvalPolicy: approvalPolicy(worker),
       sandbox: sandboxMode(worker),
@@ -622,7 +642,7 @@ export async function runCodexWorkerStreaming(options, onEvent) {
   const client = new CodexAppServerClient(url);
   const result = {
     exitCode: 0,
-    output: "",
+    output: options.recoveredOutput || "",
     stderr: "",
     turns: 0,
     inputTokens: 0,
@@ -632,8 +652,9 @@ export async function runCodexWorkerStreaming(options, onEvent) {
     totalTokens: 0,
     model: model || worker.model,
   };
-  let turnId = "";
+  let turnId = options.resumeActiveTurnId || "";
   let completedTurn = null;
+  let interruptOnAbort;
   const tokenUsageTracker = createCodexTokenUsageTracker();
   const capturedTokenUsage = (id) => tokenUsageTracker.get(id);
   const waitForCapturedTokenUsage = async (id, timeoutMs = 1000) => {
@@ -656,7 +677,9 @@ export async function runCodexWorkerStreaming(options, onEvent) {
     await ensureCodexAppServer(url, { workersDir });
     await client.connect();
     await client.initialize();
-    const threadId = await ensureThread(client, { worker, cwd, agentDef, workersDir, onWorkerPatch });
+    const threadId = options.resumeActiveTurnId
+      ? assertCodexThreadBinding(worker)
+      : await ensureThread(client, { worker, cwd, agentDef, workersDir, onWorkerPatch });
     result.codexThreadId = threadId;
     onEvent({ type: "codex_thread", threadId, text: `Codex thread: ${threadId}` });
 
@@ -665,6 +688,7 @@ export async function runCodexWorkerStreaming(options, onEvent) {
       if (params.threadId && params.threadId !== threadId) return;
 
       if (message.method === "turn/started" && params.turn?.id) {
+        if (options.resumeActiveTurnId && params.turn.id !== options.resumeActiveTurnId) return;
         turnId = params.turn.id;
         result.codexTurnId = turnId;
         applyWorkerPatch(worker, { codexActiveTurnId: turnId }, onWorkerPatch);
@@ -690,31 +714,46 @@ export async function runCodexWorkerStreaming(options, onEvent) {
       }
     });
 
-    const start = await client.request("turn/start", {
-      threadId,
-      input: buildCodexTurnInput(
-        buildCodexTaskContent({ worker, task, project, additionalContext, workersDir }),
-        attachments,
-        attachmentMentions,
-      ),
-      cwd: cwd || process.cwd(),
-      model: model || null,
-      effort: normalizeCodexEffort(worker.thinking),
-    });
-
-    turnId = start.turn.id;
+    if (options.resumeActiveTurnId) {
+      // Subscribe to the existing run without submitting the original task a
+      // second time or changing its model/cwd/permission configuration.
+      const resumed = await client.request("thread/resume", { threadId }, 60_000);
+      const observed = resumed.thread.turns?.find(t => t.id === turnId);
+      if (!observed) throw new Error(`Recovered Codex turn ${turnId} was not found`);
+      if (observed.status !== "inProgress") resolveCompleted(observed);
+    } else {
+      const start = await client.request("turn/start", {
+        threadId,
+        input: buildCodexTurnInput(
+          buildCodexTaskContent({ worker, task, project, additionalContext, workersDir }),
+          attachments,
+          attachmentMentions,
+        ),
+        cwd: cwd || process.cwd(),
+        model: model || null,
+        effort: normalizeCodexEffort(worker.thinking),
+      });
+      turnId = start.turn.id;
+    }
     result.codexTurnId = turnId;
     applyWorkerPatch(worker, { codexActiveTurnId: turnId }, onWorkerPatch);
+    onEvent({ type: "codex_turn", threadId, turnId });
 
     if (signal) {
-      const interrupt = () => {
+      interruptOnAbort = () => {
+        if (completedTurn) return;
         client.request("turn/interrupt", { threadId, turnId }, 5000).catch(() => {});
       };
-      if (signal.aborted) interrupt();
-      else signal.addEventListener("abort", interrupt, { once: true });
+      if (signal.aborted) interruptOnAbort();
+      else signal.addEventListener("abort", interruptOnAbort, { once: true });
     }
 
     const turn = await completedPromise;
+    completedTurn = turn;
+    if (options.resumeActiveTurnId) {
+      const messages = turn.items?.filter(item => item.type === "agentMessage") || [];
+      if (messages.length) result.output = messages.map(item => item.text || "").join("");
+    }
     result.turns = 1;
     applyWorkerPatch(worker, { codexThreadInitialized: true }, onWorkerPatch);
     const turnUsage = extractCodexTokenUsage(turn);
@@ -760,6 +799,7 @@ export async function runCodexWorkerStreaming(options, onEvent) {
     onEvent({ type: "done", turns: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0, model: result.model, exitCode: 1, stopReason: "error", text: result.output, codexThreadId: result.codexThreadId, codexTurnId: result.codexTurnId });
     return result;
   } finally {
+    if (interruptOnAbort) signal.removeEventListener("abort", interruptOnAbort);
     worker.codexActiveTurnId = undefined;
     onWorkerPatch?.({ codexActiveTurnId: undefined });
     client.close();

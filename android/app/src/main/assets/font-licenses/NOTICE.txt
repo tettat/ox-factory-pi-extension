@@ -1,0 +1,13 @@
+OxFactory offline reading fonts — OFL-1.1
+
+宋体: OxFactory Reading Serif, derived from Noto Serif SC Regular (weight 400).
+Upstream: https://github.com/google/fonts/tree/8b0a1d0f5983c89bc2b93f1b5fb55f9e252744b5/ofl/notoserifsc
+Copyright 2012 Google Inc. All Rights Reserved.
+
+楷体: OxFactory Reading Kai, derived from LXGW WenKai Screen v1.530.
+Upstream: https://github.com/lxgw/LxgwWenKai-Screen/releases/tag/v1.530
+Copyright holders and full license follow below in chat_kai-OFL.txt.
+
+Modifications: regular static instance (for the variable serif source), Unicode subset and renamed family. No glyph redrawing. Derived font names do not use the upstream reserved names; original names here identify the sources, not endorsement. Both font files remain under SIL Open Font License 1.1. The full original copyright notices and licenses are included alongside this notice.
+
+The bundled subset covers common Chinese, Latin, Greek, Cyrillic, punctuation and selected symbols. Other scripts, rare Chinese extensions and emoji use Android's system fallback. Code and formulas keep their dedicated fonts. Fonts are included offline and do not use Hub bandwidth.

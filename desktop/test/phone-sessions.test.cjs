@@ -1,0 +1,25 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const {randomUUID}=require('node:crypto'),{openRuntime}=require('../src/core/runtime.cjs'),{Library}=require('../src/core/library.cjs'),{createPhoneSessions}=require('../src/service/phone-sessions.cjs');
+test('phone uses desktop sessions, snapshots a public branch once and never reuses the source thread',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ox-phone-session-')),workersDir=path.join(dir,'.pi','workers'),calls=[];
+ fs.mkdirSync(path.join(workersDir,'jobs'),{recursive:true});
+ fs.writeFileSync(path.join(workersDir,'jobs','j1.json'),JSON.stringify({id:'j1',worker:'示例',kind:'talk',backend:'codex',status:'done',task:'原始需求',fullOutput:'公开答复',reasoning:'private-DO-NOT-COPY',createdAt:'2026-01-01',finishedAt:'2026-01-02'}));
+ const options={scan:async()=>[{id:'codex',name:'Codex',found:true,file:'stub'}],check:async()=>{},run:async x=>{calls.push(x);x.onBind(x.nativeId||randomUUID());return 'reply';}};
+ let rt=openRuntime(dir,options);const lib=new Library(dir,{roots:[]});await lib.choose(workersDir);let handle=createPhoneSessions(rt,lib);const req=(method,body)=>handle({method,body,workersDir,principal:'owner'});
+ t.after(()=>{rt.close();fs.rmSync(dir,{recursive:true,force:true,maxRetries:6})});
+ assert.deepEqual(await req('info',{}),{version:1});
+ const op=randomUUID(),{session:a}=await req('create',{operationId:op,title:'主线'});assert.equal((await req('create',{operationId:op,title:'主线'})).session.id,a.id);
+ await assert.rejects(req('create',{operationId:op,title:'其他'}),{code:'conflict'});
+ const send=async(id,text)=>{const operationId=randomUUID();await req('send',{id,text,operationId});while(rt.activeCount())await new Promise(r=>setTimeout(r,2));assert.equal((await req('send',{id,text,operationId})).duplicate,true);};
+ await send(a.id,'正题');const original=rt.store.raw(a.id).native_id;
+ const {session:b}=await req('branch',{id:a.id,operationId:randomUUID()});assert.equal((await req('get',{id:b.id})).turns[0].prompt,'正题');assert.equal(rt.store.raw(b.id).native_id,null);
+ await send(b.id,'旁支');assert.equal(calls[1].nativeId,null);assert.match(calls[1].text,/正题/);assert.match(calls[1].text,/旁支/);await send(a.id,'继续主线');assert.equal(calls[2].nativeId,original);assert.doesNotMatch(calls[2].text,/旁支/);
+ const eid=randomUUID(),{session:e}=await req('branch',{worker:'示例',operationId:eid});assert.equal((await req('get',{id:e.id})).turns[0].answer,'公开答复');assert.doesNotMatch(rt.store.raw(e.id).context,/DO-NOT-COPY/);
+ const long='长'.repeat(10000);await send(e.id,long);let history=await req('get',{id:e.id,limit:1});let turn=history.turns[0];
+ assert.equal(turn.promptLength,10000);assert.equal(history.nextBeforeSeq,turn.seq);const rest=await req('text',{id:e.id,seq:turn.seq,field:'prompt',offset:turn.prompt.length});assert.equal(turn.prompt+rest.text,long);
+ await assert.rejects(req('text',{id:a.id,seq:turn.seq,field:'prompt',offset:0}),{code:'notFound'});
+ await assert.rejects(handle({workersDir:dir,principal:'owner',method:'list',body:{}}),{code:'denied'});await assert.rejects(req('arbitrary',{}),{code:'denied'});
+ await assert.rejects(req('send',{id:a.id,text:'no',operationId:randomUUID(),fullAccess:true}),{code:'invalid'});
+ rt.close();rt=openRuntime(dir,options);handle=createPhoneSessions(rt,lib);assert.equal((await req('branch',{worker:'示例',operationId:eid})).session.id,e.id);assert.equal((await req('list',{})).items.length,3);
+});

@@ -7,13 +7,14 @@ import { randomUUID } from 'node:crypto';
 import * as UI from './web/ui.js';
 import * as Cache from './web/cache.js';
 import * as Prefetch from './web/prefetch.js';
+import { createBrowserRealtime } from './web/realtime.js';
 const fullSource = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
-const source = fullSource.slice(0, fullSource.indexOf("\ndocument.addEventListener('click'")).replace("import * as UI from './ui.js';", '').replace("import * as Cache from './cache.js';", '').replace("import * as Prefetch from './prefetch.js';", '');
+const source = fullSource.slice(0, fullSource.indexOf("\ndocument.addEventListener('click'")).replace("import * as UI from './ui.js';", '').replace("import * as Cache from './cache.js';", '').replace("import * as Prefetch from './prefetch.js';", '').replace("import { createBrowserRealtime } from './realtime.js';", '');
 function context({ deploymentPending = false, storageDenied = false } = {}) {
   const nodes = new Map(), values = new Map();
   const storage = { getItem: k => values.get(k) || null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) };
   const node = () => ({ innerHTML: '', value: '', dataset: {}, open: false, setAttribute() {}, contains: () => false, querySelectorAll: () => [], classList: { toggle() {}, add() {}, remove() {} }, showModal() { this.open = true; }, close() { this.open = false; } });
-  const context = vm.createContext({ UI, Cache, Prefetch, URL, window: {}, navigator: { onLine: true }, document: { querySelectorAll: () => [], querySelector: s => { if (!nodes.has(s)) nodes.set(s, s === 'meta[name="ox-backend"]' && deploymentPending ? { content: 'pending' } : node()); return nodes.get(s); } }, sessionStorage: storage, localStorage: storage, crypto: { randomUUID }, AbortSignal, setTimeout, clearTimeout, fetch: async () => { throw Error('unexpected fetch'); } });
+  const context = vm.createContext({ UI, Cache, Prefetch, createBrowserRealtime, URL, URLSearchParams, location: {origin:"https://fixture.test",hostname:"fixture.test",search:""}, window: {}, navigator: { onLine: true }, document: { querySelectorAll: () => [], querySelector: s => { if (!nodes.has(s)) nodes.set(s, s === 'meta[name="ox-backend"]' && deploymentPending ? { content: 'pending' } : node()); return nodes.get(s); } }, sessionStorage: storage, localStorage: storage, crypto: { randomUUID }, AbortSignal, setTimeout, clearTimeout, fetch: async () => { throw Error('unexpected fetch'); } });
   if (storageDenied) vm.runInContext("Object.defineProperty(globalThis, 'sessionStorage', { get() { throw Error('denied'); } }); Object.defineProperty(globalThis, 'localStorage', { get() { throw Error('denied'); } });", context);
   vm.runInContext(source, context);
   vm.runInContext("state = { devices: [{ id: 'device-a', online: true }, { id: 'device-b', online: true }], commands: [] }; selected = 'device-b';", context);
@@ -291,6 +292,43 @@ function deliveryContext() {
   return c;
 }
 
+test('large-image sending is nonblocking, source-device pinned and refreshes the unsent message timestamp', async () => {
+  const c = deliveryContext(); let release, uploadArgs, submitted;
+  c.UI = { ...UI, uploadImageParts: args => { uploadArgs = args; args.onProgress(2, 50); return new Promise(resolve => { release = resolve; }); } };
+  c.capture = body => { submitted = JSON.parse(JSON.stringify(body)); };
+  vm.runInContext(`state.devices[0].snapshot = { capabilities: ['image-chunks-v1'] };
+    attachmentItems = [{ file: { name: 'large.png', type: 'image/png', size: 50 * 1024 * 1024 }, url: 'blob:fixture' }];
+    api = async (path, body) => { capture(body); return { command: { id: body.id, state: 'queued' } }; };`, c);
+  assert.equal(vm.runInContext('imageLimitMiB()', c), 50);
+  await vm.runInContext('sendCompose({ preventDefault() {} })', c);
+  assert.equal(vm.runInContext("$('#message').value", c), '');
+  assert.equal(vm.runInContext('Object.values(outgoing)[0].phase', c), 'preparing');
+  assert.equal(vm.runInContext('Object.values(outgoing)[0].uploadProgress', c), '图片 1/1 · 4%');
+  vm.runInContext("Object.values(outgoing)[0].envelope.createdAt = Date.now() - 700000; selected = 'device-b'; openedWorker = '';", c);
+  assert.equal(uploadArgs.deviceId, 'device-a'); assert.equal(uploadArgs.worker, 'worker-a');
+  release({ attachment: { id: 'image-fixture' } });
+  await vm.runInContext('[...deliveryTasks.values()][0]', c);
+  assert.equal(submitted.deviceId, 'device-a'); assert.deepEqual(submitted.body.attachmentIds, ['image-fixture']);
+  assert.ok(Date.now() - submitted.createdAt < 1000);
+  assert.equal(vm.runInContext('Object.values(outgoing)[0].phase', c), 'accepted');
+  assert.equal(vm.runInContext('deliveryFiles.size', c), 0);
+});
+
+test('closing a chunked image preview cancels the remaining reads and releases its Blob URL', async () => {
+  const c = readingContext(), revoked = []; let finish, calls = 0;
+  c.URL = { createObjectURL: () => 'blob:fixture-preview', revokeObjectURL: url => revoked.push(url) };
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  c.UI = { ...UI, readImageParts: async args => { calls++; return new Promise(resolve => { finish = () => { args.check(); resolve({ attachment: { name: 'original.png', mimeType: 'image/png', size: png.length }, blob: new Blob([png], { type: 'image/png' }) }); }; }); } };
+  vm.runInContext("state.devices[0].snapshot = { capabilities: ['image-chunks-v1'] };", c);
+  const first = vm.runInContext("openImage('fixture-image')", c); finish(); await first;
+  assert.match(vm.runInContext("$('#dialog-body').innerHTML", c), /blob:fixture-preview/);
+  vm.runInContext('closeModal()', c); assert.deepEqual(revoked, ['blob:fixture-preview']);
+  c.UI = { ...UI, readImageParts: async args => { calls++; vm.runInContext('closeModal()', c); args.check(); throw Error('should not continue'); } };
+  await vm.runInContext("openImage('fixture-image')", c);
+  assert.equal(calls, 2); assert.equal(vm.runInContext("$('#dialog').open", c), false);
+  assert.equal(vm.runInContext('modalImageUrl', c), '');
+});
+
 test('send returns before Hub acknowledgement and preserves the pinned destination after navigation', async () => {
   const c = deliveryContext(); let finish, envelope;
   c.api = undefined;
@@ -537,4 +575,110 @@ test('stale running content cannot show the success check when the directory alr
   assert.equal(readPhase(c), 'loading');
   vm.runInContext("detail.jobs[0] = { id: 'j', status: 'done', updatedAt: '2026-01-02', reply: 'final' }; syncDetailReadIndicator();", c);
   assert.equal(readPhase(c), 'ready');
+});
+
+function attentionContext() {
+  const c = context();
+  vm.runInContext(`me = { id: 'attention-session', role: 'owner', principalId: 'owner' }; selected = 'device-a';
+    state.devices.forEach((d, i) => { d.name = d.id; d.role = 'owner'; d.snapshot = { observedAt: '2026-01-01', capabilities: ['worker-attention-v1'], workers: [
+      { id: 'worker', name: '同名员工', manager: null, attention: 'auto', unreadCount: 7, humanUnreadCount: 7 },
+      { id: 'leader', name: i ? '另一台上级' : '本机上级', manager: null, attention: 'follow', unreadCount: 0 }
+    ], jobs: [] }; }); render = () => {};`, c);
+  return c;
+}
+
+test('confirmed attention overrides are device-scoped, resist stale snapshots and yield to newer PC settings', () => {
+  const c = attentionContext();
+  vm.runInContext(`applyAttentionResult('device-a', { observedAt: '2026-01-02', worker: { worker: 'worker', manager: 'leader', attention: 'auto' } });`, c);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].humanUnreadCount', c), 0);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].unreadCount', c), 7);
+  assert.equal(vm.runInContext('state.devices[1].snapshot.workers[0].humanUnreadCount', c), 7);
+  vm.runInContext(`state.devices[0].snapshot.workers[0] = { id: 'worker', manager: null, attention: 'auto', unreadCount: 9 }; applyWorkerOverrides(state.devices[0], state.devices[0].snapshot.workers[0]);`, c);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].manager', c), 'leader');
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].unreadCount', c), 9);
+  vm.runInContext(`applyAttentionResult('device-a', { observedAt: '2026-01-01', worker: { worker: 'worker', manager: null, attention: 'follow' } });`, c);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].attention', c), 'auto');
+  vm.runInContext(`state.devices[0].snapshot.observedAt = '2026-01-03'; state.devices[0].snapshot.workers[0].attention = 'follow'; applyWorkerOverrides(state.devices[0], state.devices[0].snapshot.workers[0]);`, c);
+  assert.equal(vm.runInContext('attentionOverrides.size', c), 0);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].humanUnreadCount', c), 9);
+});
+
+test('attention changes cannot resurrect private state after logout or restore obsolete unread counts', async () => {
+  const c = attentionContext();
+  vm.runInContext(`readOverrides.set(readScope('worker', 'device-a'), { observedAt: '2026-01-04', worker: { unreadCount: 0, finishedUnreadJobs: 0 } });
+    applyAttentionResult('device-a', { observedAt: '2026-01-03', worker: { worker: 'worker', manager: 'leader', attention: 'follow' } });
+    applyWorkerOverrides(state.devices[0], state.devices[0].snapshot.workers[0]);`, c);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].humanUnreadCount', c), 0);
+  vm.runInContext(`const oldSession = me; clearPrivateBrowserState(); me = { id: 'new' }; applyAttentionResult('device-a', { observedAt: '2026-01-05', worker: { worker: 'worker', attention: 'mute' } }, oldSession);`, c);
+  assert.equal(vm.runInContext('attentionOverrides.size', c), 0); assert.equal(vm.runInContext('state.devices.length', c), 0);
+});
+
+test('worker cards escape names, muted badges disappear, collapsed employees stay expandable and hierarchy is per factory', () => {
+  const c = attentionContext();
+  vm.runInContext(`state.devices[0].snapshot.workers[0].name = '<img src=x onerror=alert(1)>'; state.devices[0].snapshot.workers[0].manager = 'leader';
+    state.devices[0].snapshot.workers.push({ id: 'folded', name: '折叠员工', attention: 'collapse', unreadCount: 42 }); renderWorkerCards();`, c);
+  const html = vm.runInContext("$('#worker-cards').innerHTML", c);
+  assert.match(html, /attention-mute/); assert.match(html, /&lt;img/); assert.doesNotMatch(html, /<img|unread-badge|另一台上级/);
+  assert.match(html, /本机上级/); assert.match(html, /<details[^>]*id="collapsed-workers" >.*折叠员工/s);
+  vm.runInContext(`expandedWorkers.add('device-a'); renderWorkerCards();`, c);
+  assert.match(vm.runInContext("$('#worker-cards').innerHTML", c), /id="collapsed-workers" open/);
+  vm.runInContext(`selected = 'device-b'; renderWorkers();`, c);
+  assert.doesNotMatch(vm.runInContext("$('#worker-relations').innerHTML", c), /本机上级/);
+});
+
+test('settings editor sends only the changed field to its captured device even if the user leaves before completion', async () => {
+  const c = attentionContext(), calls = []; let finish;
+  c.send = async (action, body, opts) => {
+    calls.push({ action, body, deviceId: opts.deviceId });
+    if (action === 'worker.attention.read') return { observedAt: '2026-01-02', workers: [{ worker: 'worker', manager: null, attention: 'auto' }] };
+    return new Promise(r => { finish = r; });
+  };
+  vm.runInContext('runCommand = send;', c); await vm.runInContext("openWorkerAttention('worker')", c);
+  c.FormData = class { get(name) { return name === 'manager' ? 'leader' : 'auto'; } };
+  vm.runInContext(`$('#attention-save-test').dataset.busy = 'false'; $('#attention-form').querySelector = () => $('#attention-save-test');`, c);
+  const saving = vm.runInContext("$('#attention-form').onsubmit({ preventDefault() {}, target: $('#attention-form') })", c);
+  assert.equal(calls.length, 2); assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), { action: 'worker.attention.update', body: { worker: 'worker', manager: 'leader' }, deviceId: 'device-a' });
+  vm.runInContext("closeModal(); selected = 'device-b';", c);
+  finish({ observedAt: '2026-01-03', worker: { worker: 'worker', manager: 'leader', attention: 'auto' } }); await saving;
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].manager', c), 'leader');
+  assert.equal(vm.runInContext('state.devices[1].snapshot.workers[0].manager', c), null);
+  assert.equal(vm.runInContext('state.devices[0].snapshot.workers[0].unreadCount', c), 7);
+  assert.equal(calls.some(c => c.action === 'read.mark'), false);
+});
+
+test('operators, viewers, legacy factories and failed settings reads never get a writable form', async () => {
+  for (const mode of ['operator', 'viewer', 'legacy', 'error']) {
+    const c = attentionContext(); c.send = async () => { if (mode === 'error') throw Error('fixture failed'); return { observedAt: '2026-01-02', workers: [{ worker: 'worker', attention: 'auto' }] }; };
+    vm.runInContext('runCommand = send;', c);
+    if (mode === 'legacy') vm.runInContext('state.devices[0].snapshot.capabilities = [];', c);
+    else if (mode !== 'error') { c.role = mode; vm.runInContext('state.devices[0].role = role;', c); }
+    await vm.runInContext("openWorkerAttention('worker')", c);
+    assert.doesNotMatch(vm.runInContext("$('#dialog-body').innerHTML", c), /data-attention-write=/);
+    assert.match(vm.runInContext("$('#dialog-body').innerHTML", c), /<fieldset disabled>/);
+  }
+});
+
+test('foreground notifications recheck attention and device/session after service worker lookup', async () => {
+  const c = attentionContext(), sent = []; let resume;
+  c.Notification = function(title, options) { sent.push({ title, options }); }; c.Notification.permission = 'granted'; c.window.Notification = c.Notification;
+  c.navigator.serviceWorker = { getRegistration: () => new Promise(r => { resume = r; }) };
+  const pending = vm.runInContext("notify({ id: 'job', worker: 'worker', status: 'done' }, 'device-a')", c);
+  vm.runInContext("state.devices[0].snapshot.workers[0].attention = 'mute';", c); resume(null); await pending; assert.equal(sent.length, 0);
+  const foreign = vm.runInContext("notify({ id: 'job', worker: 'worker', status: 'done' }, 'device-b')", c);
+  resume(null); await foreign; assert.equal(sent.length, 1); assert.equal(sent[0].options.tag, '["device-b","job"]');
+  const late = vm.runInContext("notify({ id: 'job2', worker: 'worker', status: 'done' }, 'device-b')", c);
+  vm.runInContext('me = null;', c); resume(null); await late; assert.equal(sent.length, 1);
+});
+
+test('a muted completion is consumed without an alert, and following later cannot replay old notifications', async () => {
+  const c = attentionContext(); let notifications = 0;
+  c.alert = async () => { notifications++; };
+  vm.runInContext(`notificationBaseline = true; document.hidden = true; notify = alert; renderDevicePicker = () => {}; prefetchConversations = () => {};
+    state.devices[0].snapshot.workers[0].attention = 'mute'; state.devices[0].snapshot.jobs.push({ id: 'job', worker: 'worker', status: 'done' });
+    api = async () => JSON.parse(JSON.stringify(state));`, c);
+  await vm.runInContext('refresh()', c); assert.equal(notifications, 0);
+  vm.runInContext("state.devices[0].snapshot.workers[0].attention = 'follow';", c);
+  await vm.runInContext('refresh()', c); assert.equal(notifications, 0);
+  vm.runInContext("state.devices[0].snapshot.jobs.push({ id: 'new-job', worker: 'worker', status: 'done' });", c);
+  await vm.runInContext('refresh()', c); assert.equal(notifications, 1);
 });

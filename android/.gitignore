@@ -1,0 +1,16 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+output/
+*.jks
+*.keystore
+*.log
+/.playwright-cli/
+*.clixml
+*.apk
+*.aab
+*.pem
+*.p12
+secrets/
+app/src/main/assets/asr/*.zip

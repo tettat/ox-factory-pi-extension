@@ -37,6 +37,7 @@ node .pi/extensions/ox-factory/web-server.mjs \
 └── web/
     ├── index.html           # 单页骨架（顶部状态条 + 左侧导航 + 主区 + 抽屉 + Toast）
     ├── app.js               # 原生 JS：hash 路由 + fetch 包装 + 页面渲染
+    ├── connectors.js / .css # 当前设备连接器清单，独立只读页面
     ├── math-support.js      # 公式分隔符扫描 + KaTeX 安全渲染桥
     ├── vendor/katex/        # 本地 KaTeX 0.18.5、MIT 许可证与 WOFF2 字体
     └── styles.css           # 全部 CSS 变量 + 视觉规范 + 组件样式
@@ -99,6 +100,12 @@ Pi (真实) vs Codex (shadow) side-by-side 摘要对比，按时间倒序，最�
 ### P2 · Permissions（只读）
 
 权限矩阵 + 授权记录 + grant/revoke 事件流。
+
+### 连接器（`#/connectors`）
+
+展示提供当前 Web 页的工厂设备所登记的连接器：设备 ID、状态、动作说明与本机配置指引。与 Hub 的跨设备目录无关。进入页面或手动刷新时读取同源 `GET /api/connectors`，不轮询，也不在浏览器登录、配置或执行动作。
+
+接口集成：返回 JSON `{deviceId, connectors: [{id, name, description, state, setup, actions: [{id, label, description}]}]}`；`deviceId` 为本机非空 ID，`state` 支持 `ready`、`needs-setup`、`disabled`、`draft`，`connectors` 和 `actions` 都可为空数组。服务器仅应返回可公开给该页的显示字段，尤其 `setup` 必须是无凭据的用户指引文本；页面不执行其中的标记、链接或命令。
 
 ## API 路由
 

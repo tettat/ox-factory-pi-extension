@@ -1,4 +1,4 @@
-import { esc } from './ui.js';
+import { esc, requestId } from './ui.js';
 import { fitView, clampView, zoomView, remotePoint } from './browser-geometry.js';
 export function browserUrl(value) {
   const text = String(value || '').trim();
@@ -115,7 +115,7 @@ export function mountBrowser({ host, api, device, back, toast }) {
   }
   function choose(instance, target, { tab, keepMode = false } = {}) {
     const i = instances.find(i => i.id === instance), t = tab || i?.tabs.find(t => t.id === target); if (!t?.controllable) return;
-    frameEpoch++; points.clear(); gesture = null; selected = { instance, target, title: t.title, url: t.url, view: crypto.randomUUID() }; frame = image = null; lastFrameAt = 0; lastFitSize = ''; watchedView = null; fail = ''; if (!keepMode) mode = 'view'; paused = false;
+    frameEpoch++; points.clear(); gesture = null; selected = { instance, target, title: t.title, url: t.url, view: requestId() }; frame = image = null; lastFrameAt = 0; lastFitSize = ''; watchedView = null; fail = ''; if (!keepMode) mode = 'view'; paused = false;
     $('.browser-heading strong').textContent = t.title || i.name; $('.browser-heading small').textContent = t.url; stage.hidden = false; document.documentElement.classList.add('browser-open');
     $('.browser-keyboard').hidden = true; $('.browser-options').hidden = true; $('.browser-address').hidden = true; status(); void watch();
   }
@@ -149,8 +149,8 @@ export function mountBrowser({ host, api, device, back, toast }) {
         if (destroyed || socket !== current) return;
         let m; try { m = JSON.parse(event.data); } catch { return; }
         lastMessage = Date.now();
-        if (m.type === 'ready') { connecting = false; connected = true; agentOnline = m.agentOnline; reconnectDelay = 1000; status(); if (agentOnline) { void refreshList(); if (selected) { selected = { ...selected, view: crypto.randomUUID() }; void watch(); } } else catalog(); }
-        if (m.type === 'agent') { const before = agentOnline; agentOnline = m.online; if (!agentOnline) { rejectPending(); fail = '电脑连接已断开'; } else if (!before) { fail = ''; void refreshList(); if (selected) { selected = { ...selected, view: crypto.randomUUID() }; void watch(); } } status(); }
+        if (m.type === 'ready') { connecting = false; connected = true; agentOnline = m.agentOnline; reconnectDelay = 1000; status(); if (agentOnline) { void refreshList(); if (selected) { selected = { ...selected, view: requestId() }; void watch(); } } else catalog(); }
+        if (m.type === 'agent') { const before = agentOnline; agentOnline = m.online; if (!agentOnline) { rejectPending(); fail = '电脑连接已断开'; } else if (!before) { fail = ''; void refreshList(); if (selected) { selected = { ...selected, view: requestId() }; void watch(); } } status(); }
         if (m.type === 'reply') { const p = pending.get(m.id); if (!p) return; pending.delete(m.id); clearTimeout(p.timeout); m.ok ? p.resolve(m.data) : p.reject(Error(m.error)); }
       };
       current.onclose = event => {

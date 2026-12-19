@@ -1,4 +1,3 @@
-import { sendAuthorizedMessage, listMessages } from '../comm.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -17,6 +16,11 @@ import { listWorkerTaskRequests } from '../task-requests.mjs';
 import { listFactoryTasks, getFactoryTask } from '../task-board.mjs';
 import { createJob, updateJob, appendJobEvent } from '../jobs.mjs';
 import { buildWorkerJobUnreadSummary, markWebJobRead } from '../web-job-read.mjs';
+import { sendAuthorizedMessage, listMessages } from '../comm.mjs';
+import {claimWebTalkRequest,acceptWebTalkRequest,listWebTalkJobControlRequests,acceptWebTalkJobControlRequest,failWebTalkJobControlRequest} from '../web-talk.mjs';
+import {cancelOnlyQueuedJob} from '../queue-steer.mjs';
+import {prepareReplyImage} from '../reply-image-cli.mjs';
+import {replyImageLines} from '../reply-image-reference.mjs';
 
 async function freePort() { const s = createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 async function fixture(t, hubOptions = {}) {
@@ -47,6 +51,92 @@ async function fixture(t, hubOptions = {}) {
   return { root, workersDir, principalId, deviceId, secret, code, admin, grants, registry, adapter, h, origin, connector, connectorOptions, request, login, owner, envelope, complete };
 }
 
+test('paired phone sees employee output as native reply attachments, with preview, authenticated original and no incoming-image echo', async t=>{
+  const f=await fixture(t), worker='测试员工', run=async(a,b)=>(await f.complete(f.envelope(a,b))).result;
+  const {default:sharp}=await import('sharp');
+  const output=await sharp({create:{width:23,height:11,channels:3,background:'#3149aa'}}).png().toBuffer();
+  const file=join(f.root,'result.png');writeFileSync(file,output);
+  const inbound=await run('image.upload',{worker,name:'question.png',mimeType:'image/png',data:output.toString('base64')});
+  assert.ok(inbound.ok);
+  const job=updateJob(createJob(f.workersDir,{kind:'talk',worker,task:'给我结果图',attachments:[inbound.data.attachment]}),{status:'running'});
+  const first=prepareReplyImage({workersDir:f.workersDir,worker,file}), [a]=replyImageLines(first).ids;
+  writeFileSync(file,await sharp({create:{width:19,height:12,channels:3,background:'red'}}).png().toBuffer());
+  const second=prepareReplyImage({workersDir:f.workersDir,worker,file}), [b]=replyImageLines(second).ids;
+  const part={worker,attachmentId:a,readId:randomUUID(),offset:0};
+  assert.equal((await run('image.read.part',part)).error,'ATTACHMENT_NOT_FOUND');
+  updateJob(job,{status:'done',fullOutput:second+'\n'+first,summary:second+'\n'+first});
+  const detail=await run('worker.detail',{worker,preview:true});
+  const j=detail.data.jobs.find(j=>j.id===job.id);
+  assert.deepEqual(j.attachments.map(v=>v.id),[b,a]);assert.equal(j.reply,'');assert.equal(j.summary,'');
+  const snap=await f.adapter.snapshot();assert.ok(snap.capabilities.includes('reply-images-v1'));
+  assert.equal(snap.jobs.find(r=>r.id===job.id).summary,'图片');assert.ok(!JSON.stringify(snap.jobs).includes(a));
+  assert.ok(!JSON.stringify(j.attachments).includes(f.root));assert.ok(!JSON.stringify(j.attachments).includes('data:'));
+  const full=await run('job.detail',{jobId:job.id});assert.deepEqual(full.data.job.attachments,j.attachments);
+  const thumb=await run('image.preview',{worker,attachmentId:a});assert.equal(thumb.data.preview.mimeType,'image/webp');
+  assert.equal(thumb.data.preview.width,23);assert.equal(thumb.data.preview.height,11);
+  const bytes=await run('image.read.part',part);assert.deepEqual(Buffer.from(bytes.data.data,'base64'),output);
+  assert.equal((await f.request('/api/commands',f.envelope('image.read.part',part))).status,401);
+  f.grants[f.principalId].revoked=true;
+  assert.equal((await run('image.read.part',part)).ok,false);
+});
+
+test('paired phone changes only its own exact original talk; no replacement send or running cancellation',async t=>{
+  const f=await fixture(t),worker='测试员工',run=(a,b)=>f.complete(f.envelope(a,b));
+  const send=f.envelope('talk.send',{worker,message:'original',mode:'queue'}),r=(await f.complete(send)).result.data.request;
+  const ctl={worker,requestId:r.id,originalId:send.id,intent:'steer'};
+  assert.equal((await run('talk.queue.control',ctl)).result.error,'QUEUE_CONTROL_UNAVAILABLE');
+  writeFileSync(join(f.workersDir,'queue-steer-runtime.json'),JSON.stringify({supported:true,queueControlV1:true,pid:process.pid}));
+  assert.equal((await run('talk.queue.control',{...ctl,originalId:randomUUID()})).result.error,'QUEUE_CONTROL_DENIED');
+  const second= {id:randomUUID(),action:'talk.queue.control',body:ctl,digest:commandDigest('talk.queue.control',validateAction('talk.queue.control',ctl)),role:'owner',principalId:'second_principal',expiresAt:Date.now()+30000};
+  await assert.rejects(f.adapter.execute(second),/QUEUE_CONTROL_DENIED/);
+  await assert.rejects(f.adapter.execute({...second,role:'viewer'}),/LOCAL_GRANT_DENIED/);
+  const detail=()=>run('worker.detail',{worker});
+  assert.equal((await detail()).result.data.talkRequests[0].queueState,'queue');
+  assert.equal((await run('talk.queue.control',ctl)).result.data.state,'steer-requested');
+  let rs=listWebTalkRequests(f.workersDir);assert.equal(rs.length,1);assert.equal(rs[0].id,r.id);assert.equal(rs[0].mode,'steer');assert.equal(rs[0].message,'original');
+  assert.equal((await run('talk.queue.control',{...ctl,intent:'cancel'})).result.data.state,'cancelled');
+  assert.equal((await detail()).result.data.talkRequests[0].queueState,'cancelled');
+  const send2=f.envelope('talk.send',{worker,message:'queued job',mode:'queue'}),r2=(await f.complete(send2)).result.data.request;
+  const j=createJob(f.workersDir,{worker,task:'queued job',cwd:f.root,kind:'talk'});updateJob(j,{status:'queued'});
+  claimWebTalkRequest(f.workersDir,{requestId:r2.id});acceptWebTalkRequest(f.workersDir,{requestId:r2.id,jobId:j.id,deliveryMode:'queue'});
+  const c={worker,requestId:r2.id,originalId:send2.id,intent:'cancel'},en=f.envelope('talk.queue.control',c);
+  const sent=(await f.complete(en)).result.data;assert.equal(sent.state,'submitted');
+  const replay=await f.request('/api/commands',en,f.owner);assert.equal(replay.status,200);assert.equal(replay.data.command.result.data.controlId,sent.controlId);
+  const controls=listWebTalkJobControlRequests(f.workersDir);assert.equal(controls.length,1);assert.equal(controls[0].action,'cancel-queued');assert.equal(controls[0].jobId,j.id);
+  const status={worker,requestId:r2.id,originalId:send2.id,controlId:sent.controlId};
+  assert.equal((await run('talk.queue.status',status)).result.data.state,'submitted');
+  updateJob(j,{status:'running'});assert.equal((await run('talk.queue.control',c)).result.error,'QUEUE_MESSAGE_MOVED');
+  assert.throws(()=>cancelOnlyQueuedJob({jobId:j.id,workerId:worker,queues:new Map(),markAborted:()=>assert.fail('must not cancel an active job')}));
+  failWebTalkJobControlRequest(f.workersDir,{requestId:sent.controlId,error:'already running'});
+  assert.equal((await run('talk.queue.status',status)).result.data.state,'not-applied');
+  // A distinct request is still queued when the owner consumes its control.
+  const original3=f.envelope('talk.send',{worker,message:'still waiting',mode:'queue'}),r3=(await f.complete(original3)).result.data.request;
+  const j3=createJob(f.workersDir,{worker,task:r3.message,cwd:f.root,kind:'talk'});updateJob(j3,{status:'queued'});
+  claimWebTalkRequest(f.workersDir,{requestId:r3.id});acceptWebTalkRequest(f.workersDir,{requestId:r3.id,jobId:j3.id});
+  const b3={worker,requestId:r3.id,originalId:original3.id},sent3=(await run('talk.queue.control',{...b3,intent:'cancel'})).result.data;
+  let aborted=0;const item={job:j3,controller:{abort(){aborted++}},resolve:()=>{}},keep={job:{id:j3.id+'-other'}},q=new Map([[worker,[keep,item]]]);
+  assert.throws(()=>cancelOnlyQueuedJob({jobId:j3.id,workerId:worker,queues:q,readJob:()=>({status:'running'})}));
+  const receipt=cancelOnlyQueuedJob({jobId:j3.id,workerId:worker,queues:q,readJob:()=>({status:'queued'}),markAborted:x=>updateJob(x,{status:'aborted'}),resolveAborted:x=>x,refresh:()=>{}});
+  assert.equal(aborted,1);assert.deepEqual(q.get(worker),[keep]);
+  acceptWebTalkJobControlRequest(f.workersDir,{requestId:sent3.controlId,...receipt});
+  assert.equal((await run('talk.queue.status',{...b3,controlId:sent3.controlId})).result.data.state,'cancelled');
+  assert.equal((await run('talk.queue.status',{...b3,controlId:sent.controlId})).result.error,'QUEUE_CONTROL_DENIED');
+  assert.equal((await detail()).result.data.talkRequests.find(x=>x.id===r3.id).queueState,'cancelled');
+});
+
+test('legacy ten-capability hub still syncs after queue control is enabled',async t=>{
+  const stateDir=mkdtempSync(join(tmpdir(),'ox-mobile-legacy-queue-'));t.after(()=>rmSync(stateDir,{recursive:true,force:true}));
+  const caps=[...Array.from({length:9},(_,i)=>'feature-'+i),'worker-attention-v1','image-previews-v1','talk-queue-control-v1'];
+  const seen=[];
+  const c=createConnector({hub:'http://127.0.0.1:12345',allowInsecureLoopback:true,credential:'fixture',stateDir,
+    adapter:{snapshot:async()=>({capabilities:caps})},fetchImpl:async(_url,options)=>{
+      const {snapshot}=JSON.parse(options.body);seen.push(snapshot.capabilities);
+      return snapshot.capabilities.length>10?Response.json({error:'INVALID_SNAPSHOT'},{status:400}):Response.json({version:1,commands:[],acknowledgements:[]});
+    }});
+  await c.cycle();await c.cycle({forceSnapshot:true});
+  assert.deepEqual(seen,[caps,caps.slice(0,10),caps.slice(0,10)]);
+});
+
 test('protocol rejects privilege injection, paths, unknown actions, invalid images, public plaintext transport', () => {
   assert.throws(() => validateAction('talk.send', { worker: 'employee', message: 'x', from: '用户' }));
   assert.throws(() => validateAction('shell.exec', { command: 'whoami' }));
@@ -57,6 +147,42 @@ test('protocol rejects privilege injection, paths, unknown actions, invalid imag
   assert.throws(() => validateHubUrl('https://user:password@example.com'));
   assert.doesNotThrow(() => validateHubUrl('http://127.0.0.1:1234', true));
   assert.doesNotThrow(() => validateHubUrl('https://factory.example.com'));
+});
+
+test('phone read receipts synchronize desktop unread through Hub without creating activity tasks', async t => {
+  const f = await fixture(t), job = createJob(f.workersDir, { worker: '测试员工', task: 'read sync', cwd: f.root });
+  appendJobEvent(job, { type: 'text', text: '第一条' }); updateJob(job, { status: 'done', summary: '第一条' });
+  const view = await f.complete(f.envelope('worker.detail', { worker: '测试员工' }));
+  const r = view.result.data.jobs.find(j => j.id === job.id).readState; assert.equal(r.unread, true);
+  const mark = await f.complete(f.envelope('read.mark', { worker: '测试员工', tokens: [r.token] }));
+  assert.equal(mark.result.ok, true); assert.deepEqual(mark.result.data.acknowledged, [r.revision]);
+  assert.equal(buildWorkerJobUnreadSummary(f.workersDir, [job]).byJob.get(job.id).unread, false);
+  assert.equal((await f.request('/api/state', undefined, f.owner)).data.commands.some(c => c.action === 'read.mark'), false);
+  const invitation = await f.request('/api/pairings', { role: 'viewer', devices: [f.deviceId] }, f.owner), viewer = await f.login(invitation.data.code);
+  const viewerDetail = await f.complete(f.envelope('job.detail', { jobId: job.id }), viewer);
+  assert.equal(viewerDetail.result.data.job.readState.token, undefined);
+  assert.equal((await f.request('/api/commands', f.envelope('read.mark', { worker: '测试员工', tokens: [r.token] }), viewer)).status, 403);
+  appendJobEvent(job, { type: 'text', text: 'PC 已读' }); updateJob(job, { status: 'done' }); markWebJobRead(f.workersDir, job);
+  const pcRead = await f.complete(f.envelope('job.detail', { jobId: job.id })); assert.equal(pcRead.result.data.job.readState.unread, false);
+  f.grants[f.principalId].role = 'viewer';
+  await assert.rejects(f.adapter.execute({ id: randomUUID(), action: 'read.mark', body: { worker: '测试员工', tokens: [r.token] }, role: 'owner', principalId: f.principalId, digest: commandDigest('read.mark', { worker: '测试员工', tokens: [r.token] }), expiresAt: Date.now() + 10000 }), /LOCAL_GRANT_DENIED/);
+});
+
+test('opening phone details returns one batch for all history, including messages outside the visible window', async t => {
+  const f = await fixture(t), jobs = [];
+  for (let i = 0; i < 33; i++) {
+    const j = createJob(f.workersDir, { worker: '测试员工', task: 'history ' + i, cwd: f.root });
+    appendJobEvent(j, { type: 'text', text: 'historical reply' }); jobs.push(updateJob(j, { status: 'done' }));
+  }
+  for (let i = 0; i < 103; i++) sendAuthorizedMessage(f.workersDir, { from: '用户', to: '测试员工', content: 'older message ' + i });
+  const view = await f.complete(f.envelope('worker.detail', { worker: '测试员工', readHistory: true }));
+  assert.equal(view.result.ok, true); assert.equal(view.result.data.jobs.length, 30); assert.equal(view.result.data.messages.length, 100);
+  const r = view.result.data.historyRead; assert.equal(r.unread, true);
+  const result = await f.complete(f.envelope('read.mark', { worker: '测试员工', tokens: [r.token] }));
+  assert.deepEqual(result.result.data.acknowledged, [r.revision]);
+  assert.ok([...buildWorkerJobUnreadSummary(f.workersDir, jobs).byJob.values()].every(j => !j.unread));
+  assert.ok(listMessages(f.workersDir, { worker: '测试员工', limit: 100000 }).every(m => m.read));
+  assert.equal((await f.request('/api/state', undefined, f.owner)).data.commands.some(c => c.action === 'read.mark'), false);
 });
 
 test('project summaries sync through Hub and a viewer can request only read-only project details', async t => {
@@ -322,42 +448,6 @@ test('revoking an enrollment issuer invalidates their outstanding device enrollm
   const enrollment = await f.request('/api/enrollments', {}, other); assert.equal(enrollment.status, 201);
   await f.request('/api/revoke', { kind: 'session', id: other.id }, f.owner);
   assert.equal((await f.request('/connector/enroll', { code: enrollment.data.code, name: 'late device' })).status, 401);
-});
-
-test('phone read receipts synchronize desktop unread through Hub without creating activity tasks', async t => {
-  const f = await fixture(t), job = createJob(f.workersDir, { worker: '测试员工', task: 'read sync', cwd: f.root });
-  appendJobEvent(job, { type: 'text', text: '第一条' }); updateJob(job, { status: 'done', summary: '第一条' });
-  const view = await f.complete(f.envelope('worker.detail', { worker: '测试员工' }));
-  const r = view.result.data.jobs.find(j => j.id === job.id).readState; assert.equal(r.unread, true);
-  const mark = await f.complete(f.envelope('read.mark', { worker: '测试员工', tokens: [r.token] }));
-  assert.equal(mark.result.ok, true); assert.deepEqual(mark.result.data.acknowledged, [r.revision]);
-  assert.equal(buildWorkerJobUnreadSummary(f.workersDir, [job]).byJob.get(job.id).unread, false);
-  assert.equal((await f.request('/api/state', undefined, f.owner)).data.commands.some(c => c.action === 'read.mark'), false);
-  const invitation = await f.request('/api/pairings', { role: 'viewer', devices: [f.deviceId] }, f.owner), viewer = await f.login(invitation.data.code);
-  const viewerDetail = await f.complete(f.envelope('job.detail', { jobId: job.id }), viewer);
-  assert.equal(viewerDetail.result.data.job.readState.token, undefined);
-  assert.equal((await f.request('/api/commands', f.envelope('read.mark', { worker: '测试员工', tokens: [r.token] }), viewer)).status, 403);
-  appendJobEvent(job, { type: 'text', text: 'PC 已读' }); updateJob(job, { status: 'done' }); markWebJobRead(f.workersDir, job);
-  const pcRead = await f.complete(f.envelope('job.detail', { jobId: job.id })); assert.equal(pcRead.result.data.job.readState.unread, false);
-  f.grants[f.principalId].role = 'viewer';
-  await assert.rejects(f.adapter.execute({ id: randomUUID(), action: 'read.mark', body: { worker: '测试员工', tokens: [r.token] }, role: 'owner', principalId: f.principalId, digest: commandDigest('read.mark', { worker: '测试员工', tokens: [r.token] }), expiresAt: Date.now() + 10000 }), /LOCAL_GRANT_DENIED/);
-});
-
-test('opening phone details returns one batch for all history, including messages outside the visible window', async t => {
-  const f = await fixture(t), jobs = [];
-  for (let i = 0; i < 33; i++) {
-    const j = createJob(f.workersDir, { worker: '测试员工', task: 'history ' + i, cwd: f.root });
-    appendJobEvent(j, { type: 'text', text: 'historical reply' }); jobs.push(updateJob(j, { status: 'done' }));
-  }
-  for (let i = 0; i < 103; i++) sendAuthorizedMessage(f.workersDir, { from: '用户', to: '测试员工', content: 'older message ' + i });
-  const view = await f.complete(f.envelope('worker.detail', { worker: '测试员工', readHistory: true }));
-  assert.equal(view.result.ok, true); assert.equal(view.result.data.jobs.length, 30); assert.equal(view.result.data.messages.length, 100);
-  const r = view.result.data.historyRead; assert.equal(r.unread, true);
-  const result = await f.complete(f.envelope('read.mark', { worker: '测试员工', tokens: [r.token] }));
-  assert.deepEqual(result.result.data.acknowledged, [r.revision]);
-  assert.ok([...buildWorkerJobUnreadSummary(f.workersDir, jobs).byJob.values()].every(j => !j.unread));
-  assert.ok(listMessages(f.workersDir, { worker: '测试员工', limit: 100000 }).every(m => m.read));
-  assert.equal((await f.request('/api/state', undefined, f.owner)).data.commands.some(c => c.action === 'read.mark'), false);
 });
 
 test('background preview is read-only, never signs read proofs, and is bounded across phones', async t => {

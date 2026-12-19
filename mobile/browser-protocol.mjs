@@ -1,12 +1,14 @@
 // Shared by the browser, local agent and both relay implementations.
+import {MIRROR,mirrorRequest} from './embedded-mirror.mjs';
 export const BROWSER_PROTOCOL = 'ox-browser-v1';
-export const MAX_WIRE = 600000;
+export const MAX_WIRE = 8 * 1024 * 1024;
 const ident = v => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(v);
 const number = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
 export function webPage(value) {
   try { const u = new URL(value); return !u.username && !u.password && (['http:', 'https:'].includes(u.protocol) || value === 'about:blank'); } catch { return false; }
 }
 export function requestMessage(m) {
+  if(MIRROR.has(m?.action))return mirrorRequest(m);
   if (!m || Object.getPrototypeOf(m) !== Object.prototype || m.type !== 'request' || !ident(m.id)) throw Error('INVALID_BROWSER_REQUEST');
   const allowed = ['type', 'id', 'action', 'instance', 'target', 'view', 'frame', 'x', 'y', 'dx', 'dy', 'text', 'key', 'url', 'quality'];
   if (Object.keys(m).some(k => !allowed.includes(k))) throw Error('INVALID_BROWSER_REQUEST');

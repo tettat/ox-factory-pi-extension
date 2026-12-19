@@ -1,6 +1,7 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
+import { normalizeSourceDevice } from './source-device.mjs';
 import {
   TALK_IMAGE_MAX_COUNT,
   filterTalkAttachmentMentionsInText,
@@ -51,7 +52,7 @@ export function normalizeWebTalkMode(value) {
 
 function normalizeControlAction(value) {
   const action = String(value || "").trim().toLowerCase();
-  if (action === "cancel" || action === "edit") return action;
+  if (action === "cancel" || action === "edit" || action === "steer" || action === "cancel-queued") return action;
   throw new Error(`不支持的 web job control action: ${value}`);
 }
 
@@ -117,7 +118,8 @@ function releaseRequestLock(workersDir, requestId, fd) {
   }
 }
 
-export function createWebTalkRequest(workersDir, input) {
+export function createWebTalkRequest(workersDir, input, { trustedSourceDevice } = {}) {
+  const sourceDevice = normalizeSourceDevice(trustedSourceDevice);
   const worker = String(input?.worker || "").trim();
   const message = String(input?.message || "").trim();
   const attachments = normalizeAttachments(input?.attachments);
@@ -138,8 +140,8 @@ export function createWebTalkRequest(workersDir, input) {
   if (idempotencyKey) {
     const existing = readJsonl(webTalkRequestsFile(workersDir)).find(e => REQUEST_EVENT_TYPES.has(e.type) && e.idempotencyKey === idempotencyKey);
     if (existing) {
-      const shape = x => JSON.stringify([x.worker, x.message, x.from, x.mode, (x.attachments || []).map(a => a.id), x.attachmentMentions || []]);
-      if (shape(existing) !== shape({ worker, message, from, mode, attachments, attachmentMentions })) throw new Error("talk idempotency conflict");
+      const shape = x => JSON.stringify([x.worker, x.message, x.from, x.mode, (x.attachments || []).map(a => a.id), x.attachmentMentions || [], normalizeSourceDevice(x.sourceDevice)]);
+      if (shape(existing) !== shape({ worker, message, from, mode, attachments, attachmentMentions, sourceDevice })) throw new Error("talk idempotency conflict");
       return getWebTalkRequest(workersDir, existing.id) || { ...existing, status: "pending" };
     }
   }
@@ -154,6 +156,7 @@ export function createWebTalkRequest(workersDir, input) {
     attachments,
     attachmentMentions,
     mode,
+    ...(sourceDevice ? { sourceDevice } : {}),
     ...(idempotencyKey ? { idempotencyKey } : {}),
     createdAt: nowIso(),
   };
@@ -300,6 +303,9 @@ function requirePendingWebTalkRequest(workersDir, requestId) {
 }
 
 export function editWebTalkRequest(workersDir, { requestId, message, mode, from = "web" }) {
+  const fd = tryAcquireRequestLock(workersDir, requestId);
+  if (fd == null) throw Error('消息正在被接管，请刷新后重试');
+  try {
   const request = requirePendingWebTalkRequest(workersDir, requestId);
   const nextMessage = message == null ? request.message : String(message || "").trim();
   const nextMode = mode == null ? request.mode || "auto" : normalizeWebTalkMode(mode);
@@ -322,9 +328,13 @@ export function editWebTalkRequest(workersDir, { requestId, message, mode, from 
   };
   appendJsonl(webTalkRequestsFile(workersDir), event);
   return getWebTalkRequest(workersDir, request.id);
+  } finally { releaseRequestLock(workersDir, requestId, fd); }
 }
 
 export function cancelWebTalkRequest(workersDir, { requestId, reason, from = "web" }) {
+  const fd=tryAcquireRequestLock(workersDir,requestId);
+  if(fd==null) throw new Error("请求正在由调度器处理");
+  try {
   const request = requirePendingWebTalkRequest(workersDir, requestId);
   const event = {
     type: "cancelled",
@@ -335,6 +345,7 @@ export function cancelWebTalkRequest(workersDir, { requestId, reason, from = "we
   };
   appendJsonl(webTalkRequestsFile(workersDir), event);
   return getWebTalkRequest(workersDir, request.id);
+  } finally {releaseRequestLock(workersDir,requestId,fd);}
 }
 
 export function createWebTalkJobControlRequest(workersDir, input) {

@@ -1,0 +1,18 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <queries><package android:name="cn.oxfactory.mobile" /><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
+    <application android:label="牛马工厂测试驱动" android:allowBackup="false">
+        <activity android:name=".SpeechProbeActivity" android:exported="true" android:label="本机语音识别检查" />
+        <activity android:name=".VoicePlaybackActivity" android:exported="true" android:label="接线球合成语音验收" />
+        <activity android:name=".ControlWorkspaceActivity" android:exported="true" android:resizeableActivity="true" android:label="合成工作屏">
+            <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+        </activity>
+        <activity android:name=".ImageCaptureActivity" android:exported="true" android:label="牛马工厂图片验收">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="image/png" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

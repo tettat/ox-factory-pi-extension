@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 import * as UI from './web/ui.js';
-import { JSDOM } from 'jsdom';
-test('mobile keeps long live speech and steer visible, retains stable bubbles and finishes normally', {}, () => {
+let JSDOM;
+try { ({JSDOM}=await import('../projects/oneboard/node_modules/jsdom/lib/api.js')); } catch {}
+test('mobile keeps long live speech and steer visible, retains stable bubbles and finishes normally', {skip:!JSDOM}, () => {
   const dom=new JSDOM('<div id="timeline"></div><button id="jump-latest"></button>');
   const source=readFileSync(new URL('./web/app.js',import.meta.url),'utf8');
   const ctx=vm.createContext({document:dom.window.document,window:dom.window,UI,

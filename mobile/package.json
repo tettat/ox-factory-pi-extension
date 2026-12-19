@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@netlify/blobs": "11.1.0",
+    "sharp": "0.35.5",
     "web-push": "3.6.7",
     "ws": "8.22.0"
   },
