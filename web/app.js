@@ -2684,7 +2684,7 @@
               }) : null,
             ]),
           ]);
-        
+
   }
 
   function renderWorkers(workers) {

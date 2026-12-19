@@ -5154,4 +5154,3 @@ test("web markdown loads local KaTeX assets before the dashboard app", () => {
   assert.match(serverSource, /"\.woff2":\s*"font\/woff2"/);
   assert.match(packageSource, /node --check web\/math-support\.js/);
 });
-
