@@ -202,6 +202,38 @@ export function grantPermission(workersDir, input) {
   return grant;
 }
 
+// Only called by the main factory's user-directed hiring flow. Use concrete
+// employee IDs so a hire doesn't unlock old-to-old pairs or other actions.
+export function grantNewHireCollaboration(workersDir, { workerId, workers, actor }) {
+  if (!workerId || workerId === "*") throw new Error("协作授权需要具体员工 ID");
+  const peers = [...new Set(Array.from(workers)
+    .filter(w => w?.id && w.id !== "*" && w.id !== workerId && w.status !== "fired" && !w.remote)
+    .map(w => w.id))].sort();
+  if (!peers.length) return { peers: 0, added: 0 };
+  const plans = [{ subject: workerId, targets: peers }, ...peers.map(subject => ({ subject, targets: [workerId] }))];
+  const actions = ["message:send", "work:assign"];
+  const state = readPermissions(workersDir);
+  const pending = [];
+  for (const plan of plans) {
+    if (!hasPermission(workersDir, { subject: actor, action: "permission:manage", target: plan.subject })) {
+      throw new Error(`${actor} 没有权限给 ${plan.subject} 授权`);
+    }
+    if (isFactoryAdmin(workersDir, plan.subject)) continue;
+    const targets = plan.targets.filter(target => !actions.every(action => state.grants.some(grant =>
+      grantMatches(grant, { subject: plan.subject, action, target }))));
+    if (targets.length) pending.push({
+      id: randomId("grant"), subject: plan.subject, targets, actions,
+      grantedBy: actor, note: "用户要求：正式员工入职时默认双向站内信和派活", createdAt: nowIso(),
+    });
+  }
+  if (pending.length) {
+    state.grants.push(...pending);
+    writePermissions(workersDir, state);
+    for (const grant of pending) appendJsonl(permissionEventsFile(workersDir), { type: "grant", ...grant });
+  }
+  return { peers: peers.length, added: pending.length };
+}
+
 function intersects(left = [], right = []) {
   if (right.length === 0) return true;
   return left.some((item) => right.includes(item));
@@ -238,6 +270,19 @@ export function revokePermission(workersDir, input) {
 export function listPermissions(workersDir, { subject } = {}) {
   const state = readPermissions(workersDir);
   return state.grants.filter((grant) => !subject || grant.subject === subject);
+}
+
+// UI revokes one reviewed grant, not every overlapping grant for the employee.
+export function revokePermissionGrant(workersDir, { grantId, revokedBy = '秘书' } = {}) {
+  if (!String(grantId || '').trim()) throw new Error('grantId 不能为空');
+  const state = readPermissions(workersDir);
+  const grant = state.grants.find(g => g.id === grantId && !g.revokedAt);
+  if (!grant) return null;
+  state.grants = state.grants.filter(g => g.id !== grantId);
+  writePermissions(workersDir, state);
+  const revoked = { ...grant, revokedAt: nowIso(), revokedBy };
+  appendJsonl(permissionEventsFile(workersDir), { type: 'revoke', ...revoked });
+  return revoked;
 }
 
 function requiredMessageAction(to) {

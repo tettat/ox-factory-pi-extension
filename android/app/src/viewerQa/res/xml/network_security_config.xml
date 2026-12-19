@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Disposable instrumentation app only. USB/local and isolated home-LAN
+         fixtures; no global cleartext and no change to the release policy. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain></domain-config>
+    <domain-config cleartextTrafficPermitted="true"><domain>192.168.50.10</domain></domain-config>
+</network-security-config>

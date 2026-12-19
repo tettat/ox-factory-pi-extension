@@ -1,0 +1,50 @@
+.connectors-page { max-width: 1080px; gap: 16px; }
+.connectors-page :is(h1, h2, h3, p, dl, dd) { margin: 0; }
+.connectors-page :is(h2, p, code, strong) { overflow-wrap: anywhere; }
+.connectors__header { gap: 10px; }
+.connectors__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.connectors__row > :is(.pill, .btn) { flex-shrink: 0; }
+.connectors__row .btn[aria-disabled="true"] { opacity: 0.5; cursor: wait; }
+.connectors__title { font-size: 23px; line-height: 1.35; }
+.connectors__scope,
+.connectors__description,
+.connectors__hint { color: var(--text-secondary); font-size: 13px; }
+.connectors__device {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-faint);
+  align-items: baseline;
+}
+.connectors__device dt { color: var(--text-secondary); font-weight: 600; }
+.connectors__device dd { min-width: 0; }
+.connectors__device code,
+.connectors__id { font-family: var(--font-mono); font-size: 12px; }
+.connectors__id { color: var(--text-secondary); }
+.connectors__list,
+.connectors__action-list { list-style: none; margin: 0; padding: 0; }
+.connectors__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  align-items: start;
+  gap: 14px;
+}
+.connectors__card { gap: 10px; min-width: 0; }
+.connectors__name { font-size: 16px; min-width: 0; }
+.connectors__label { font-size: 12px; font-weight: 600; }
+.connectors__actions { padding-top: 10px; border-top: 1px solid var(--border-faint); }
+.connectors__actions > .connectors__description { margin-top: 4px; }
+.connectors__action { padding: 6px 0 0; }
+.connectors__action + .connectors__action { margin-top: 4px; }
+.connectors__action-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.connectors__action-label > * { min-width: 0; }
+.connectors__setup { display: grid; gap: 4px; padding: 9px 12px; border-radius: var(--r-2); background: var(--bg-subtle); }
+.connectors__setup-text { color: var(--text-secondary); font-size: 13px; white-space: pre-wrap; }
+.connectors__error > .empty__title { color: var(--status-error-fg); }

@@ -42,3 +42,33 @@ test('push retry outbox survives restart; 410 removes an expired subscription', 
   const restarted = createPushCoordinator({ ...f.options, state: recovered, driver: { send: async () => { throw { statusCode: 410 }; } } });
   await restarted.drain(); assert.equal(recovered.pushSubscriptions['phone-a'], undefined); assert.equal(Object.keys(recovered.pushDeliveries).length, 0);
 });
+
+test('push follows attention defaults and overrides without changing jobs or exposing employee names', async () => {
+  for (const [manager, attention, expected] of [[null, 'auto', 1], ['boss', 'auto', 0], ['boss', 'follow', 1], [null, 'mute', 0], [null, 'collapse', 0]]) {
+    const f = fixture(), worker = { id: 'PRIVATE NAME', manager, attention, unreadCount: 7, humanUnreadCount: 7 };
+    f.device.snapshot.workers = [worker]; f.device.snapshot.capabilities = ['worker-attention-v1'];
+    const before = JSON.stringify(f.device.snapshot);
+    f.push.enqueue(f.device, { jobs: [] }); await f.push.drain();
+    assert.equal(f.sent.length, expected); assert.equal(JSON.stringify(f.device.snapshot), before);
+    assert.doesNotMatch(JSON.stringify(f.sent), /PRIVATE NAME|SECRET TASK/);
+  }
+});
+
+test('queued or retrying push is suppressed after mute, including old unattributed deliveries', async () => {
+  for (const legacy of [false, true]) {
+    const f = fixture(); f.device.snapshot.workers = [{ id: 'PRIVATE NAME', attention: 'follow' }];
+    f.push.enqueue(f.device, { jobs: [] });
+    if (legacy) delete Object.values(f.state.pushDeliveries)[0].worker;
+    f.device.snapshot.capabilities = ['worker-attention-v1']; f.device.snapshot.workers[0].attention = 'mute';
+    await f.push.drain(); assert.equal(f.sent.length, 0); assert.ok(Object.values(f.state.pushDeliveries)[0].finishedAt);
+    f.device.snapshot.workers[0].attention = 'follow'; await f.push.drain(); assert.equal(f.sent.length, 0, 'following later must not replay historical suppressed notifications');
+  }
+});
+
+test('push uses the source factory when two devices have identically named employees', async () => {
+  const f = fixture(); f.device.snapshot.workers = [{ id: 'PRIVATE NAME', attention: 'mute' }];
+  const second = structuredClone(f.device); second.id = 'device-b'; second.snapshot.workers[0].attention = 'follow';
+  f.state.devices[second.id] = second;
+  f.push.enqueue(f.device, { jobs: [] }); f.push.enqueue(second, { jobs: [] }); await f.push.drain();
+  assert.equal(f.sent.length, 1); assert.equal(Object.values(f.state.pushDeliveries)[0].deviceId, 'device-b');
+});

@@ -1,14 +1,24 @@
 import {
   appendFileSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
-import { markOutsourceRunsStaleForJob } from "./outsource-agents.mjs";
+import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { basename, dirname, join, resolve } from "node:path";
+import { markOutsourceRunsStaleForJob, outsourceRunsFile } from "./outsource-agents.mjs";
+import { readJsonl } from "./jsonl-reader.mjs";
+import { tailEvents, eventsSince } from './event-reader.mjs';
+import { recordUsageCheckpoint, retainObservedUsage } from './token-usage-journal.mjs';
 
 const TERMINAL_STATUSES = new Set(["done", "failed", "aborted", "stale"]);
 const MAX_LATEST_REPLY_CHARS = 8000;
@@ -20,6 +30,23 @@ const JOB_LIST_CACHE_DEEP_CHECK_MS = 30000;
 const JOB_LIST_VERSION_FILE = ".job-list-version";
 
 const jobListCache = new Map();
+const webJobListCache = new Map();
+const jobListReadContext = new AsyncLocalStorage();
+
+// Only explicit collection readers opt in. Reads/writes of selected jobs remain strict.
+export function withJobListReadTolerance(callback) {
+  return jobListReadContext.run(new Map(), callback);
+}
+
+export function getJobListReadWarnings() {
+  const context = jobListReadContext.getStore();
+  return context ? [...context.values()] : undefined;
+}
+
+function publishJobListWarnings(warnings = []) {
+  const context = jobListReadContext.getStore();
+  if (context) for (const warning of warnings) context.set(warning.jobId, warning);
+}
 
 function jobListVersionFile(jobsDir) {
   return join(jobsDir, JOB_LIST_VERSION_FILE);
@@ -77,9 +104,14 @@ function cloneJob(job) {
 
 function listCachedJobs(workersDir) {
   const { jobsDir } = ensureJobDirs(workersDir);
+  const tolerant = Boolean(jobListReadContext.getStore());
+  const cache = tolerant ? webJobListCache : jobListCache;
   const now = Date.now();
-  const cached = jobListCache.get(jobsDir);
-  if (cached && now < cached.trustUntil) return cached.jobs;
+  const cached = cache.get(jobsDir);
+  if (cached && now < cached.trustUntil) {
+    publishJobListWarnings(cached.warnings);
+    return cached.jobs;
+  }
 
   const shallowSignal = jobListShallowSignal(jobsDir);
   if (
@@ -89,6 +121,7 @@ function listCachedJobs(workersDir) {
     && !cachedListHasOpenJobs(cached)
   ) {
     cached.trustUntil = now + JOB_LIST_CACHE_TRUST_MS;
+    publishJobListWarnings(cached.warnings);
     return cached.jobs;
   }
 
@@ -97,19 +130,30 @@ function listCachedJobs(workersDir) {
     cached.shallowSignal = shallowSignal;
     cached.trustUntil = now + JOB_LIST_CACHE_TRUST_MS;
     cached.deepCheckAfter = now + JOB_LIST_CACHE_DEEP_CHECK_MS;
+    publishJobListWarnings(cached.warnings);
     return cached.jobs;
   }
+  const warnings = [];
   const jobs = readdirSync(jobsDir)
     .filter((name) => name.endsWith(".json"))
-    .map((name) => readJob(join(jobsDir, name)))
+    .flatMap((name) => {
+      try { return [readJob(join(jobsDir, name))]; }
+      catch (error) {
+        if (!tolerant || error.code !== "ERR_JOB_CORRUPT") throw error;
+        warnings.push({ jobId: name.slice(0, -5), reason: error.reason, code: error.code });
+        return [];
+      }
+    })
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  jobListCache.set(jobsDir, {
+  cache.set(jobsDir, {
     fingerprint,
     shallowSignal,
     jobs,
+    warnings,
     trustUntil: now + JOB_LIST_CACHE_TRUST_MS,
     deepCheckAfter: now + JOB_LIST_CACHE_DEEP_CHECK_MS,
   });
+  publishJobListWarnings(warnings);
   return jobs;
 }
 
@@ -155,20 +199,219 @@ export function createJob(workersDir, input) {
 
 export function readJob(jobOrPath) {
   const file = typeof jobOrPath === "string" ? jobOrPath : jobOrPath.jobFile;
-  return JSON.parse(readFileSync(file, "utf8"));
+  // I/O errors (including ENOENT/EACCES) keep their original codes. Corruption
+  // is never an implicit queued/terminal job or permission to continue.
+  const text = readFileSync(file, "utf8");
+  let job;
+  try {
+    job = JSON.parse(text);
+  } catch (cause) {
+    throw corruptJobError(file, text.trim() ? "invalid-json" : "empty", cause);
+  }
+  if (!job || typeof job !== "object" || Array.isArray(job)
+    || ["id", "status", "jobFile", "eventFile"].some((key) => typeof job[key] !== "string" || !job[key].trim())
+    || !sameJobPath(job.jobFile, file)) {
+    throw corruptJobError(file, "invalid-metadata");
+  }
+  return job;
+}
+
+function corruptJobError(file, reason, cause) {
+  const error = new Error(`Cannot read job ${file}: ${reason}; explicit recovery review required`, { cause });
+  error.code = "ERR_JOB_CORRUPT";
+  error.jobFile = file;
+  error.reason = reason;
+  return error;
 }
 
 export function writeJob(job) {
-  mkdirSync(join(job.jobFile, ".."), { recursive: true });
-  writeFileSync(job.jobFile, `${JSON.stringify(job, null, 2)}\n`, "utf8");
-  const jobsDir = join(job.jobFile, "..");
+  const data = `${JSON.stringify(job, null, 2)}\n`;
+  const jobsDir = dirname(job.jobFile);
+  mkdirSync(jobsDir, { recursive: true });
+  // Same-directory exclusive temp: no cross-volume copy fallback, no truncate
+  // of the previous job, and no sweeping another writer's temporary files.
+  const temp = join(jobsDir, `.${basename(job.jobFile)}.${process.pid}.${randomUUID()}.tmp`);
+  let fd;
+  let created = false;
+  try {
+    fd = openSync(temp, "wx");
+    created = true;
+    writeFileSync(fd, data, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    // Windows readers/AV can briefly hold the destination without delete-share.
+    // Retry only transient sharing errors; never delete/truncate the old job.
+    for (let attempt = 0; ; attempt++) {
+      try { renameSync(temp, job.jobFile); break; }
+      catch (error) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt >= 3) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
+      }
+    }
+    created = false;
+  } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch (closeError) { error.closeError = closeError; }
+    }
+    if (created) {
+      try { unlinkSync(temp); } catch (cleanupError) { error.cleanupError = cleanupError; }
+    }
+    throw error;
+  }
   jobListCache.delete(jobsDir);
+  webJobListCache.delete(jobsDir);
   touchJobListVersion(jobsDir);
 }
 
+function recoveryId(value, label) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,180}$/.test(value)) {
+    throw new Error(`Recovery requires an exact safe ${label}`);
+  }
+  return value;
+}
+
+function sameJobPath(a, b) {
+  if (typeof a !== "string" || !a) return false;
+  const normalize = (file) => process.platform === "win32" ? resolve(file).toLowerCase() : resolve(file);
+  return normalize(a) === normalize(b);
+}
+
+// Read-only review artifact, deliberately NOT an execution/repair API. Existing
+// writers do not participate in a CAS lock; hash-then-rename would still race.
+// No directory creation, registry/profile lookup, PID probe, lifecycle append,
+// diagnostic copy or writeJob call is permitted in this planning path.
+export function planOutsourceJobRecovery(workersDir, { runId } = {}) {
+  if (typeof workersDir !== "string" || !workersDir.trim()) throw new Error("Recovery requires explicit workersDir");
+  recoveryId(runId, "runId");
+  // Reduce only authoritative lifecycle/identity fields, not all stream deltas.
+  // Avoid getOutsourceRun's retained events and linked-job mirror: validate the
+  // ledger job ID before opening ANY job path. Memory stays bounded even when
+  // almost the entire large ledger belongs to this run.
+  let source;
+  let createdCount = 0;
+  let linkedJobId;
+  let runEventCount = 0;
+  let recordedLedgerStatus = null;
+  let recordedOwnerPid = null;
+  const runHash = createHash("sha256");
+  for (const event of readJsonl(outsourceRunsFile(workersDir))) {
+    if (event.id !== runId && event.runId !== runId) continue;
+    if ((event.id && event.id !== runId) || (event.runId && event.runId !== runId)) throw new Error("Recovery run identity mismatch");
+    if (event.jobId) {
+      recoveryId(event.jobId, "linked jobId");
+      if (linkedJobId && linkedJobId !== event.jobId) throw new Error("Recovery run/job identity mismatch");
+      linkedJobId = event.jobId;
+    }
+    runEventCount++;
+    runHash.update(`${JSON.stringify(event)}\n`);
+    if (event.type === "run_created") {
+      createdCount++;
+      source = event;
+      recordedLedgerStatus = event.status || "queued";
+    } else if (event.type === "running") {
+      recordedLedgerStatus = "running";
+      recordedOwnerPid = Number.isInteger(event.pid) && event.pid > 0 ? event.pid : null;
+    } else if (event.type === "completed") {
+      recordedLedgerStatus = event.status || "done";
+      if (!["done", "failed", "cancelled"].includes(recordedLedgerStatus)) throw new Error("Recovery completion evidence is invalid");
+    } else if (["cancelled", "stale", "aborted"].includes(event.type)) {
+      recordedLedgerStatus = event.type;
+    }
+  }
+  if (createdCount !== 1) throw new Error("Recovery requires exactly one authoritative run_created record");
+  const jobId = recoveryId(source.jobId, "linked jobId");
+  const profile = source.profileName || source.profile;
+  if (linkedJobId !== jobId || typeof profile !== "string" || !profile.trim()
+    || (source.profile && source.profile !== profile)
+    || (source.profileSnapshot?.name && source.profileSnapshot.name !== profile)
+    || (source.status && source.status !== "queued")
+    || (source.project != null && typeof source.project !== "string")
+    || (source.cwd != null && typeof source.cwd !== "string")
+    || typeof source.task !== "string" || !source.task.trim()
+    || typeof source.createdAt !== "string" || !Number.isFinite(Date.parse(source.createdAt))) {
+    throw new Error("Recovery authoritative metadata identity mismatch or incomplete creation evidence");
+  }
+  const jobFile = join(resolve(workersDir), "jobs", `${jobId}.json`);
+  const eventFile = join(resolve(workersDir), "events", `${jobId}.jsonl`);
+  const verifiedJobFields = {
+    id: jobId, kind: "outsource-run", worker: `外包:${profile}`,
+    project: source.project || "outsource", task: source.task,
+    cwd: source.cwd || "", sessionFile: "", createdAt: source.createdAt,
+    jobFile, eventFile,
+  };
+  let original;
+  try {
+    if (statSync(jobFile).size > 16 * 1024 * 1024) throw new Error("Recovery target exceeds 16 MiB review bound");
+    original = readFileSync(jobFile);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  let damage = original === undefined ? "missing" : original.toString("utf8").trim() ? "invalid-json" : "empty";
+  if (original?.length) {
+    let parsed;
+    try { parsed = JSON.parse(original.toString("utf8")); damage = "invalid-metadata"; } catch {}
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const key of ["id", "kind", "worker", "project", "task", "cwd", "sessionFile", "createdAt"]) {
+        if (key in parsed && parsed[key] !== verifiedJobFields[key]) throw new Error(`Recovery damaged metadata identity mismatch: ${key}`);
+      }
+      for (const key of ["jobFile", "eventFile"]) {
+        if (key in parsed && !sameJobPath(parsed[key], verifiedJobFields[key])) throw new Error(`Recovery damaged metadata identity mismatch: ${key}`);
+      }
+      if (["id", "status", "jobFile", "eventFile"].every((key) => typeof parsed[key] === "string" && parsed[key].trim())) {
+        throw new Error("Recovery refuses a valid job; only missing/empty/invalid targets are eligible");
+      }
+      damage = "invalid-metadata";
+    }
+  }
+
+  let jobEventCount = 0;
+  let recordedThreadId = null;
+  let recordedTurnId = null;
+  const jobHash = createHash("sha256");
+  for (const event of readJsonl(eventFile)) {
+    if ((event.jobId && event.jobId !== jobId) || (event.runId && event.runId !== runId)
+      || (event.worker && event.worker !== verifiedJobFields.worker)) throw new Error("Recovery job event identity mismatch");
+    jobEventCount++;
+    jobHash.update(`${JSON.stringify(event)}\n`);
+    if (["codex_thread", "codex_turn", "usage"].includes(event.type) && event.threadId) {
+      if (typeof event.threadId !== "string" || (recordedThreadId && event.threadId !== recordedThreadId)) {
+        throw new Error("Recovery thread evidence is ambiguous");
+      }
+      recordedThreadId = event.threadId;
+      if (event.turnId) {
+        if (typeof event.turnId !== "string") throw new Error("Recovery turn evidence is invalid");
+        recordedTurnId = event.turnId;
+      }
+    }
+  }
+  const plan = {
+    schema: "ox-factory.job-recovery-plan/v1", dryRun: true, applySupported: false,
+    runId, jobId,
+    target: { jobFile, damage, exists: original !== undefined, bytes: original?.length ?? null,
+      sha256: original === undefined ? null : createHash("sha256").update(original).digest("hex") },
+    verifiedJobFields,
+    execution: { status: "unknown", recordedLedgerStatus,
+      recordedOwnerPid,
+      recordedThreadId, recordedTurnId, ownerLivenessVerified: false },
+    evidence: { runEventCount, runEventsSha256: runHash.digest("hex"),
+      jobEventCount, parsedJobEventsSha256: jobHash.digest("hex") },
+    warnings: [
+      "Only verifiable metadata can be recovered; execution status is unknown. Historical PID/thread/turn is not proof of current ownership.",
+      "No status, heartbeat, completion or permission is inferred. No apply command is shipped; existing writers do not participate in a CAS lock.",
+      "JSONL replay ignores malformed records and snapshots each file separately; this is not a cross-file transaction or an execution authorization.",
+      "Future apply requires root review, exact target bytes/absence plus plan hash, same-directory diagnostic copy and standard writeJob; hashing alone cannot prevent TOCTOU.",
+    ],
+  };
+  return { ...plan, planSha256: createHash("sha256").update(JSON.stringify(plan)).digest("hex") };
+}
+
 export function updateJob(jobOrPath, patch) {
-  const job = readJob(jobOrPath);
-  Object.assign(job, patch, { updatedAt: nowIso() });
+  const previous = readJob(jobOrPath);
+  const job = retainObservedUsage(previous, { ...patch, updatedAt: nowIso() });
+  if (['inputTokens', 'cachedInputTokens', 'outputTokens', 'totalTokens'].some(k => Object.hasOwn(patch, k))) {
+    Object.assign(job, recordUsageCheckpoint(previous, job, patch.usageUpdatedAt || (previous.status !== 'running' && job.finishedAt ? job.finishedAt : nowIso())));
+  }
   writeJob(job);
   if (typeof jobOrPath === "object") Object.assign(jobOrPath, job);
   return job;
@@ -205,20 +448,13 @@ export function appendJobEventIfOpen(jobOrPath, event) {
 export function tailJobEvents(jobOrPath, limit = 50) {
   const job = typeof jobOrPath === "string" ? readJob(jobOrPath) : jobOrPath;
   if (!existsSync(job.eventFile)) return [];
-  const lines = readFileSync(job.eventFile, "utf8").trim().split("\n").filter(Boolean);
-  return lines.slice(-limit).map((line) => JSON.parse(line));
+  return tailEvents(job.eventFile, limit);
 }
 
 export function readJobEventsSince(jobOrPath, offset = 0, limit = 200) {
   const job = typeof jobOrPath === "string" ? readJob(jobOrPath) : jobOrPath;
   if (!existsSync(job.eventFile)) return { events: [], nextOffset: 0 };
-  const lines = readFileSync(job.eventFile, "utf8").trim().split("\n").filter(Boolean);
-  const start = Math.max(0, Math.min(Number(offset) || 0, lines.length));
-  const end = Math.min(lines.length, start + Math.max(1, Number(limit) || 200));
-  return {
-    events: lines.slice(start, end).map((line) => JSON.parse(line)),
-    nextOffset: end,
-  };
+  return eventsSince(job.eventFile, offset, limit);
 }
 
 export function listJobs(workersDir, { worker, status, limit = 20 } = {}) {
@@ -227,6 +463,13 @@ export function listJobs(workersDir, { worker, status, limit = 20 } = {}) {
     .filter((job) => !status || job.status === status)
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   return jobs.slice(-limit).map(cloneJob);
+}
+
+// A damaged historical record must not block unrelated workers from accepting
+// new messages. Never invent a job or lifecycle state for the skipped record.
+export function listHealthyJobs(workersDir, options = {}) {
+  const read = () => listJobs(workersDir, options);
+  return jobListReadContext.getStore() ? read() : withJobListReadTolerance(read);
 }
 
 export function isTerminalJob(job) {
@@ -296,15 +539,22 @@ export function recoverOpenJobsOnStartup(
   options = {},
 ) {
   const now = toDate(options.now);
-  const openJobs = listJobs(workersDir, { limit: 10000 }).filter((job) => !isTerminalJob(job));
+  const enumeration = withJobListReadTolerance(() => {
+    const jobs = listJobs(workersDir, { limit: 10000 });
+    return { jobs, corruptJobs: getJobListReadWarnings() };
+  });
+  const openJobs = enumeration.jobs.filter((job) => !isTerminalJob(job));
+  const preserved = new Set(options.preserveJobIds || []);
   const summary = {
     totalOpen: openJobs.length,
     recovered: 0,
     stale: 0,
     checkedAt: now.toISOString(),
+    corruptJobs: enumeration.corruptJobs,
   };
 
   for (const job of openJobs) {
+    if (preserved.has(job.id)) continue;
     if (hasFreshJobHeartbeat(job, { ...options, now })) {
       const alreadyOrphan = job.status === "orphan-running";
       const recoveredJob = updateJob(job, {
@@ -435,6 +685,7 @@ export function formatJobEvent(event) {
   }
   if (event.type === "codex_thread") return `[codex:thread] ${event.threadId || event.text || ""}`;
   if (event.type === "claude_session") return `[claude:session] ${event.sessionId || event.text || ""}`;
+  if (event.type === "zcode_session") return `[zcode:session] ${event.sessionId || event.text || ""}`;
   if (event.type === "kimi_session") return `[kimi:session] ${event.sessionId || event.text || ""}`;
   if (event.type === "compaction") return `[compact:${event.phase || "unknown"}] ${event.text || ""}`;
   if (event.type === "error") return `[${event.willRetry === true ? "retry" : "error"}] ${event.message || event.text || ""}`;

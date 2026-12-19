@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { constants as osConstants, setPriority } from "node:os";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { hostname } from 'node:os';
@@ -67,7 +68,7 @@ async function main() {
     const response = await fetch(o.hub + '/connector/enroll', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: o.name || hostname() }), redirect: 'error', signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error(`Enrollment rejected: HTTP ${response.status}`);
     const enrollment = await response.json();
-    writeJson(file, { hub: o.hub, deviceId: enrollment.deviceId, credential: enrollment.credential, workersDir, stateDir: join(dir, 'connector'), factoryUrl: o.factory || 'http://127.0.0.1:8787', allowInsecureLoopback: dev, grants: { [enrollment.principalId]: { actor: o.actor, role: 'owner' } } });
+    writeJson(file, { hub: o.hub, credential: enrollment.credential, workersDir, stateDir: join(dir, 'connector'), factoryUrl: o.factory || 'http://127.0.0.1:8787', allowInsecureLoopback: dev, grants: { [enrollment.principalId]: { actor: o.actor, role: 'owner' } } });
     console.log(JSON.stringify({ enrolled: true, deviceId: enrollment.deviceId, connectorConfig: file, note: 'The explicit local actor binding remains the authorization boundary. No worker permissions modified.' })); return;
   }
   if (command === 'init' || command === 'hub-init') {
@@ -122,9 +123,19 @@ async function main() {
   if (command === 'connector') {
     const file = resolve(o.config || join(dir, 'connector-config.json')), stored = readJson(file, null); if (!stored) throw new Error('Connector config missing');
     const c = { ...stored, ...(o['runtime-state'] ? { stateDir: resolve(o['runtime-state']) } : {}) };
+    if (process.platform === "win32") { try { setPriority(0, process.env.OX_FACTORY_CONNECTION_PRIORITY === 'high' ? osConstants.priority.PRIORITY_HIGH : osConstants.priority.PRIORITY_ABOVE_NORMAL); } catch { /* scheduling hint, not startup requirement */ } }
     const release = lockProcess(join(c.stateDir, 'connector.lock'));
     const { createFactoryAdapter } = await import('./factory-adapter.mjs');
-    const adapter = createFactoryAdapter({ ...c, grants: () => readJson(file, {}).grants });
+    const { readLocalUsage } = await import('./usage-window.mjs');
+    let desktopBridge = null;
+    if (process.platform === 'win32') {
+      try {
+        const { createRequire } = await import('node:module');
+        const { createConnectorMirrorBridge } = createRequire(import.meta.url)('./desktop-mirror-sdk/index.cjs');
+        desktopBridge = createConnectorMirrorBridge();
+      } catch {}
+    }
+    const adapter = createFactoryAdapter({ ...c, desktopBridge, localUsage: readLocalUsage, grants: () => readJson(file, {}).grants });
     const connector = createConnector({ ...c, adapter });
     const controller = new AbortController();
     process.once('SIGINT', () => controller.abort()); process.once('SIGTERM', () => controller.abort()); process.once('exit', release);
@@ -132,10 +143,10 @@ async function main() {
     const health = createConnectorHealthReporter(c);
     try {
       await connector.run(controller.signal, status => {
-        health(status);
+        health(status, adapter.getDirectorySource());
         if (status !== previous) { console.log(`[mobile-connector] ${status}`); previous = status; }
       });
-    } finally { try { health('stopped'); } finally { release(); } }
+    } finally { try { desktopBridge?.close?.(); } catch {} try { health('stopped'); } finally { release(); } }
     return;
   }
   console.log('Commands: init (local development), hub-init (server), connector-import, enroll, hub, connector, pairing, push-init, doctor. Use --state path. Loopback HTTP requires --allow-loopback-http true. See mobile/README.md.');

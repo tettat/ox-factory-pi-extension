@@ -1,4 +1,5 @@
 import { Fault, fields, hash, string } from './protocol.mjs';
+import { shouldNotify } from './web/attention.js';
 
 export function validateSubscription(value) {
   fields(value, ['endpoint', 'expirationTime', 'keys']);
@@ -39,11 +40,12 @@ export function createPushCoordinator({ state, driver, persist, now, canSee }) {
     const before = new Map((previous.jobs || []).map(j => [j.id, j.status]));
     for (const job of device.snapshot.jobs) {
       if (!['done', 'completed', 'succeeded', 'failed', 'cancelled'].includes(job.status) || before.get(job.id) === job.status) continue;
+      if (!shouldNotify(device.snapshot, job.worker)) continue;
       for (const s of sessions()) {
         if (s.revokedAt || s.expiresAt <= now() || !canSee(s, device) || !state.pushSubscriptions[s.id]) continue;
         const key = hash([device.id, job.id, job.status, s.id].join(':'));
         if (state.pushDeliveries[key]) continue;
-        state.pushDeliveries[key] = { deviceId: device.id, sessionId: s.id, createdAt: now(), nextAt: now(), attempts: 0, tag: 'ox-' + key.slice(0, 29),
+        state.pushDeliveries[key] = { deviceId: device.id, worker: job.worker, sessionId: s.id, createdAt: now(), nextAt: now(), attempts: 0, tag: 'ox-' + key.slice(0, 29),
           payload: { title: job.status === 'failed' ? '工厂任务未成功' : '工厂有新结果', body: '打开随身工作台查看最新状态和结果。', tag: 'ox-' + key.slice(0, 29) } };
       }
     }
@@ -62,7 +64,7 @@ export function createPushCoordinator({ state, driver, persist, now, canSee }) {
       if (dirty) persist();
       for (const d of Object.values(state.pushDeliveries).filter(d => !d.finishedAt && d.nextAt <= now()).slice(0, 20)) {
         const s = sessions().find(s => s.id === d.sessionId), device = state.devices[d.deviceId], sub = state.pushSubscriptions[d.sessionId];
-        if (!s || s.revokedAt || s.expiresAt <= now() || !sub || !canSee(s, device) || now() - d.createdAt > 3600000 || d.attempts >= 5) { d.finishedAt = now(); persist(); continue; }
+        if (!s || s.revokedAt || s.expiresAt <= now() || !device || !sub || !canSee(s, device) || !shouldNotify(device.snapshot, d.worker) || now() - d.createdAt > 3600000 || d.attempts >= 5) { d.finishedAt = now(); persist(); continue; }
         d.attempts++; d.nextAt = now() + Math.min(300000, 10000 * 2 ** d.attempts); persist();
         try { await driver.send(sub, d.payload, d.tag); d.finishedAt = now(); }
         catch (e) {

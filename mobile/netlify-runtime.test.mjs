@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initialState } from './hub.mjs';
@@ -140,13 +140,14 @@ test('cloud payload limits are enforced before accessing the store', async () =>
 
 test('cloud bundle keeps runtime code outside public and contains no local Hub state or bootstrap', t => {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  mkdirSync(join(root, 'output'), { recursive: true });
   const parent = mkdtempSync(join(root, 'output/netlify-hub-test-')), output = join(parent, 'bundle');
   assert.ok(parent.startsWith(join(root, 'output') + '/') || parent.startsWith(join(root, 'output') + '\\'));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
   const report = prepareNetlifyHub({ output, origin, siteId });
+  assert.equal(readFileSync(join(output, 'runtime', 'web', 'attention.js'), 'utf8'), readFileSync(join(output, 'public', 'attention.js'), 'utf8'));
+  assert.equal(readFileSync(join(output, 'runtime', 'web', 'image-limits.js'), 'utf8'), readFileSync(join(output, 'public', 'image-limits.js'), 'utf8'));
   assert.equal(report.stateIncluded, false); assert.equal(report.mode, 'persistent-netlify-hub');
-  assert.deepEqual(readdirSync(join(output, 'public')).sort(), ['_headers', 'app.js', 'browser-geometry.js', 'browser.js', 'cache.js', 'desktop-channel.js', 'desktop.js', 'icon.svg', 'index.html', 'manifest.webmanifest', 'markdown.js', 'prefetch.js', 'style.css', 'sw.js', 'ui.js', 'vendor']);
+  assert.deepEqual(readdirSync(join(output, 'public')).sort(), ['_headers', 'app.js', 'attention.js', 'browser-geometry.js', 'browser.js', 'cache.js', 'desktop-channel.js', 'desktop.js', 'icon.svg', 'image-limits.js', 'image-transfer.js', 'index.html', 'manifest.webmanifest', 'markdown.js', 'prefetch.js', 'realtime.js', 'style.css', 'sw.js', 'ui.js', 'vendor']);
   assert.match(readFileSync(join(output, 'runtime', 'hub.mjs'), 'utf8'), /from '\.\/web-assets\.mjs'/);
   assert.match(readFileSync(join(output, 'runtime', 'web-assets.mjs'), 'utf8'), /vendor\/markdown-engine\.js/);
   assert.ok(readFileSync(join(output, 'public', 'vendor', 'fonts', 'KaTeX_Size4-Regular.woff2')).length > 100);
@@ -155,6 +156,8 @@ test('cloud bundle keeps runtime code outside public and contains no local Hub s
   assert.ok(!config.includes('[[redirects]]')); assert.ok(config.includes('directory = "functions"'));
   const html = readFileSync(join(output, 'public', 'index.html'), 'utf8');
   assert.ok(html.includes('ox-login')); assert.ok(!html.includes('content="pending"'));
+  assert.match(html, /name="ox-max-image-mib" content="50"/);
+  assert.match(html, /name="ox-inline-image-mib" content="2"/);
 });
 
 test('browser ticket issuance/binding is CAS protected and follows CSRF, scope, credential and session revocation', async () => {

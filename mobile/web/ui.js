@@ -1,9 +1,13 @@
 import { renderMarkdown } from './markdown.js';
+export { uploadImageParts, readImageParts, imageDownloadName, IMAGE_MAX_BYTES } from './image-transfer.js';
+import { humanUnreadCount, attentionFields } from './attention.js';
+export { attentionFields, effectiveAttention, humanUnreadCount, unreadNumber, managerCandidates, managerTrail, shouldNotify } from './attention.js';
+export const attentionLabels = { auto: '自动（随上下级）', follow: '正常关注', mute: '不提醒', collapse: '折叠收起' };
 // Pure presentation helpers. No network, credentials, DOM writes or raw HTML input.
 export const VERSION = '0.7.3';
 export const labels = { idle: '空闲', busy: '忙碌', running: '执行中', queued: '排队中', pending: '等待接管', processing: '接管中', accepted: '已接管', reported: '已回传', done: '完成', completed: '完成', succeeded: '完成', failed: '失败', cancelled: '已取消', offline: '离线', vacation: '休假', TODO: '待开始' };
 export const roles = { owner: '所有者', operator: '操作员', viewer: '只读' };
-export const actions = { 'talk.send': '员工对话', 'task.assign': '派发任务', 'task.create': '创建看板任务', 'task.update': '更新看板任务', 'image.upload': '上传图片' };
+export const actions = { 'talk.send': '员工对话', 'task.assign': '派发任务', 'task.create': '创建看板任务', 'task.update': '更新看板任务', 'image.upload': '上传图片', 'worker.attention.update': '调整关系与关注' };
 export const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const terminal = value => ['done', 'completed', 'succeeded', 'failed', 'cancelled', 'reported'].includes(value);
 export const busy = value => ['busy', 'running', 'processing', 'accepted'].includes(value);
@@ -66,11 +70,11 @@ export function projectList(snapshot = {}, { query = '', status = '', sort = 'ac
   return result.filter(p => (!status || (status === 'registered' ? p.source === 'entity' : status === 'activity' ? p.source === 'activity' : p.status === status)) && match(query, [p.name, p.id, p.summary, ...(p.aliases || []), ...p.participants]))
     .sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name, 'zh-CN') : b.lastActivity - a.lastActivity || a.name.localeCompare(b.name, 'zh-CN'));
 }
-export function workerList(workers, { query = '', status = '', backend = '', favorites = [], deviceId = '', recent = {}, activity = {}, sort = 'favorites' } = {}) {
+export function workerList(workers, { query = '', status = '', backend = '', manager = '', favorites = [], deviceId = '', recent = {}, activity = {}, sort = 'favorites' } = {}) {
   const favorite = w => favorites.includes(JSON.stringify([deviceId, w.id]));
   const byName = (a, b) => String(a.name).localeCompare(String(b.name), 'zh-CN');
   const byActivity = (a, b) => Math.max(stamp(b.lastInteractionAt), activity[b.id] || 0) - Math.max(stamp(a.lastInteractionAt), activity[a.id] || 0);
-  return [...(workers || [])].filter(w => match(query, [w.name, w.id, w.role, w.backend]) && (!backend || w.backend === backend) && (!status || (status === 'favorites' ? favorite(w) : status === 'busy' ? busy(w.status) : w.status === status)))
+  return [...(workers || [])].filter(w => match(query, [w.name, w.id, w.role, w.backend]) && (!manager || attentionFields(w).manager === (manager === '__user__' ? null : manager)) && (!backend || w.backend === backend) && (!status || (status === 'favorites' ? favorite(w) : status === 'busy' ? busy(w.status) : w.status === status)))
     .sort((a, b) => sort === 'name' ? byName(a, b) : sort === 'activity' ? byActivity(a, b) || byName(a, b) : sort === 'tokens' ? (b.tokenToday?.total || 0) - (a.tokenToday?.total || 0) || byActivity(a, b) || byName(a, b) : Number(favorite(b)) - Number(favorite(a)) || (recent[JSON.stringify([deviceId, b.id])] || 0) - (recent[JSON.stringify([deviceId, a.id])] || 0) || byName(a, b));
 }
 export const tokenNumber = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -128,7 +132,7 @@ export function readIndicator(phase, label) {
   return `<span class="read-indicator" data-state="${state}" role="img" aria-label="${esc(label)}" title="${esc(label)}">${glyph}</span>`;
 }
 export function unreadBadge(worker) {
-  const count = Math.max(0, Math.trunc(Number(worker.finishedUnreadJobs ?? worker.unreadCount) || 0));
+  const count = humanUnreadCount(worker);
   return count ? `<span class="unread-badge" aria-label="${count} 条未读" title="与电脑同步的未读状态">${count > 99 ? '99+' : count}</span>` : '';
 }
 export function messageReadBadge(read, phase = '') {
@@ -141,4 +145,14 @@ export function visiblyInside(rect, root) {
   const height = Math.max(0, Math.min(rect.bottom, root.bottom) - Math.max(rect.top, root.top));
   const width = Math.max(0, Math.min(rect.right, root.right) - Math.max(rect.left, root.left));
   return rect.height > 0 && root.height > 0 && width > 0 && height >= Math.min(rect.height, root.height) * .6;
+}
+// randomUUID is HTTPS-only in browsers; getRandomValues is available on trusted home HTTP too.
+// Request IDs retain UUID v4 entropy without weakening authentication or using Math.random.
+export function requestId(source = globalThis.crypto) {
+  if (typeof source?.randomUUID === 'function') return source.randomUUID();
+  if (typeof source?.getRandomValues !== 'function') throw Error('当前浏览器不能生成安全请求编号');
+  const bytes = source.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map(n => n.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
 }

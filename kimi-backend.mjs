@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { buildWorkerSystemPrompt, buildWorkerTaskPrompt } from "./worker-prompts.mjs";
+import {createKimiUsageReader,findKimiSessionDir} from './kimi-usage.mjs';
 
 function clean(value) {
   return String(value || "").trim();
@@ -143,6 +144,23 @@ export async function runKimiWorkerStreaming(options, onEvent) {
     model: clean(worker.model),
     kimiSessionId: clean(worker.kimiSessionId),
   };
+  let usageReader;
+  const existingDir=worker.kimiSessionInitialized && findKimiSessionDir(worker.kimiSessionId);
+  if(existingDir) usageReader=createKimiUsageReader({sessionDir:existingDir,skipExisting:true});
+  const captureUsage=()=>{
+    try {
+      if(!usageReader && state.observedSessionId) {
+        const dir=findKimiSessionDir(state.sessionId);
+        if(dir) usageReader=createKimiUsageReader({sessionDir:dir});
+      }
+      if(!usageReader) return;
+      const usage=usageReader.read();
+      if(usage.usageRecords && usage.usageRecords!==result.usageRecords) {
+        Object.assign(result,usage);
+        onEvent({type:'usage',...usage,model:result.model,tokenUsageSchema:'kimi-exclusive-v1'});
+      }
+    } catch { /* Optional telemetry cannot interrupt the employee. */ }
+  };
 
   try {
     result.exitCode = await new Promise((resolve) => {
@@ -160,6 +178,7 @@ export async function runKimiWorkerStreaming(options, onEvent) {
         for (const event of kimiStreamLineToEvents(line, state)) {
           onEvent(event);
         }
+        captureUsage();
       };
 
       proc.stdout.on("data", (chunk) => {
@@ -197,6 +216,7 @@ export async function runKimiWorkerStreaming(options, onEvent) {
     });
 
     result.output = state.output || "(无文本输出)";
+    captureUsage();
     result.turns = state.turns || (result.output ? 1 : 0);
     result.kimiSessionId = clean(state.sessionId || worker.kimiSessionId);
 
@@ -235,18 +255,19 @@ export async function runKimiWorkerStreaming(options, onEvent) {
     return result;
   } catch (error) {
     const message = error?.message || String(error);
+    captureUsage();
     onEvent({ type: "error", message });
-    onEvent({ type: "done", turns: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0, model: worker?.model, exitCode: 1, stopReason: "error", text: "", kimiSessionId: worker?.kimiSessionId });
+    onEvent({ ...result, type: "done", model: worker?.model, exitCode: 1, stopReason: "error", text: "", kimiSessionId: worker?.kimiSessionId });
     return {
       exitCode: 1,
       output: "",
       stderr: message,
       turns: 0,
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      reasoningOutputTokens: 0,
-      totalTokens: 0,
+      inputTokens: result.inputTokens,
+      cachedInputTokens: result.cachedInputTokens,
+      outputTokens: result.outputTokens,
+      reasoningOutputTokens: result.reasoningOutputTokens,
+      totalTokens: result.totalTokens,
       stopReason: "error",
       errorMessage: message,
       model: worker?.model,

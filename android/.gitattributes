@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.jar binary
+*.ttf binary
+# Preserve verbatim upstream license bytes (including original trailing spaces).
+app/src/main/assets/font-licenses/*-OFL.txt -text -whitespace

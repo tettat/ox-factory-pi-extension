@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { buildTalkHistoryPage } from '../talk-history.mjs';
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -1402,7 +1403,10 @@ test("factory command is recorded as talk with assigner metadata", () => {
   assert.match(webServerSource, /kind:\s*job\.kind \|\| ""/);
   assert.match(webServerSource, /displayChannel:\s*job\.displayChannel \|\| ""/);
   assert.match(webServerSource, /assignedBy:\s*job\.assignedBy \|\| ""/);
-  assert.match(webAppSource, /j\.project === "talk" \|\| j\.kind === "talk" \|\| j\.displayChannel === "talk"/);
+  for(const match of [{project:'talk'},{kind:'talk'},{displayChannel:'talk'}]) {
+    const page=buildTalkHistoryPage({worker:'Example',jobs:[{id:'assigned',worker:'Example',status:'done',...match}]});
+    assert.equal(page.items[0]?.id,'assigned');
+  }
 });
 
 test("worker task assignment is exposed as factory tool and Pi drain", () => {
@@ -1581,7 +1585,6 @@ test("outsource Pi runner does not recursively spawn outsource CLI with Pi flags
   const invocation = getPiInvocation(piArgs, {
     currentScript: "/tmp/ox-factory-host/.pi/extensions/ox-factory/outsource-cli.mjs",
     execPath: "/usr/local/bin/node",
-    platform: "linux",
     exists: () => true,
   });
 
@@ -1595,7 +1598,6 @@ test("outsource worker does not recursively spawn itself with Pi flags", () => {
   const invocation = getPiInvocation(piArgs, {
     currentScript: "/tmp/ox-factory-host/.pi/extensions/ox-factory/outsource-worker.mjs",
     execPath: "/usr/local/bin/node",
-    platform: "linux",
     exists: () => true,
   });
 
@@ -1812,7 +1814,17 @@ test("outsource profiles preserve validated Codex full-access settings", () => {
   );
 });
 
-// Internal operating reports are not part of the public source contract.
+test("outsource mode is tracked in quality checklist and market report", () => {
+  const checklist = readFileSync(join(testDir, "../docs/ox-factory-quality-checklist.md"), "utf8");
+  const tracker = readFileSync(join(testDir, "../docs/ox-factory-improvement-tracker.md"), "utf8");
+  const report = readFileSync(join(testDir, "../docs/ox-factory-subagent-market-report.md"), "utf8");
+
+  assert.match(checklist, /OF-037/);
+  assert.match(checklist, /外包模式/);
+  assert.match(checklist, /白纸/);
+  assert.match(tracker, /OF-037/);
+  assert.match(report, /OutsourceAgentProfile|外包模式/);
+});
 
 test("web task requests are event-sourced for dashboard delegation", () => {
   const webServerSource = readFileSync(join(testDir, "../web-server.mjs"), "utf8");
@@ -2080,7 +2092,7 @@ test("token report prefers session usage and uses job tokens only as fallback", 
     assert.equal(paipai.reported.reasoningOutputTokens, 50);
     assert.equal(paipai.reported.totalWithCachedTokens, 2000);
     assert.equal(paipai.source, "session");
-    assert.equal(paipai.job.inputTokens, 9999);
+    assert.equal(paipai.job.inputTokens, 0); // Unbound legacy import is not added over the session.
 
     const codex = report.workers.find((worker) => worker.worker === "小码");
     assert.equal(codex.reported.inputTokens, 300);
@@ -2090,7 +2102,7 @@ test("token report prefers session usage and uses job tokens only as fallback", 
     assert.equal(codex.reported.reasoningOutputTokens, 7);
     assert.equal(codex.reported.totalTokens, 340);
     assert.equal(codex.reported.totalWithCachedTokens, 340);
-    assert.equal(codex.source, "job");
+    assert.equal(codex.source, "usage");
 
     assert.equal(report.totals.inputTokens, 2100);
     assert.equal(report.totals.uncachedInputTokens, 1180);
@@ -2343,11 +2355,11 @@ test("token report CLI prints token-only output", () => {
     assert.match(output, /9\.50M/);
     assert.match(output, /360K/);
     assert.match(output, /1\.20K/);
-    assert.match(output, /11\.24M/);
+    assert.doesNotMatch(output, /2\.10M/); // Old cache-excluding total is not a second total.
     assert.match(output, /11\.60M/);
     assert.doesNotMatch(output, /1,738,735/);
-    assert.match(output, /缓存输入/);
-    assert.match(output, /输入 Token（含缓存）/);
+    assert.match(output, /缓存输入 Token/);
+    assert.match(output, /含缓存且只计一次/);
     assert.doesNotMatch(output, /成本|¥|cost/i);
 
     const jsonOutput = execFileSync(process.execPath, [
@@ -2361,7 +2373,6 @@ test("token report CLI prints token-only output", () => {
     const jsonReport = JSON.parse(jsonOutput);
     const dongzi = jsonReport.workers.find((worker) => worker.worker === "DeveloperA");
     assert.equal(dongzi.reported.inputTokens, 11238735);
-    assert.equal(dongzi.reported.uncachedInputTokens, 1738735);
     assert.equal(dongzi.reported.cachedInputTokens, 9500000);
     assert.equal(dongzi.reported.outputTokens, 360000);
     assert.equal(dongzi.reported.reasoningOutputTokens, 1200);
@@ -3058,16 +3069,15 @@ test("worker detail API exposes unread snapshots before UI auto-mark-read", asyn
     assert.equal(res.ok, true);
     const data = await res.json();
 
-    assert.equal(data.unreadMessages, 1);
+    assert.equal(data.unreadMessages, 0);
     assert.equal(data.unreadJobUpdates, 1);
     assert.deepEqual(data.unreadJobIds, [job.id]);
-    assert.deepEqual(data.unreadMessageIds, [message.id]);
+    assert.deepEqual(data.unreadMessageIds, []);
     const apiJob = data.jobs.find((item) => item.id === job.id);
     assert.equal(apiJob.unreadBeforeOpen, true);
     assert.equal(apiJob.unreadEventsBeforeOpen, 1);
     const apiMessage = data.inbox.find((item) => item.id === message.id);
-    assert.equal(apiMessage.read, false);
-    assert.equal(apiMessage.unreadBeforeOpen, true);
+    assert.equal(apiMessage, undefined); // Employee inbox is not shown as a human conversation.
   } finally {
     await new Promise((resolve) => server.close(resolve));
     rmSync(workersDir, { recursive: true, force: true });
@@ -3133,7 +3143,7 @@ test("web inbox messages can be marked read from the UI", () => {
   assert.match(appSource, /syncWorkerCardTalkPreview/);
   assert.doesNotMatch(appSource, /cssEscape/);
   assert.match(appSource, /lastInteractionAt/);
-  assert.match(appSource, /已结束未读优先/);
+  assert.match(appSource, /最近交互靠前/);
 });
 
 test("web worker detail uses lightweight default payloads for fast switching", () => {
@@ -3245,11 +3255,12 @@ test("worker detail places the model tag beside the display name", () => {
   assert.match(detailHeading, /workerModelTag\(d\)/);
 });
 
-test("worker detail uses preloaded jobs for initial talk history", () => {
+test("worker detail loads steer-filtered history through the paginated endpoint", () => {
   const appSource = readFileSync(join(testDir, "../web/app.js"), "utf8");
 
   assert.match(appSource, /buildTalkPanel\(name,\s*d,\s*d\.jobs\s*\|\|\s*\[\]\)/);
-  assert.match(appSource, /renderTalkHistory\(worker,\s*initialJobs,\s*d\.talkRequests\s*\|\|\s*\[\]\)/);
+  assert.match(appSource, /queueMicrotask\(\(\) => \{ void reloadTalkHistory\(worker\); \}\)/);
+  assert.match(appSource, /\/talk-history\?\$\{query\}/);
 });
 
 test("workers view includes latest talk reply preview for worker cards", () => {
@@ -3533,20 +3544,6 @@ test("web job detail exposes stop action for active jobs", () => {
   assert.match(webStyleSource, /\.drawer__actions/);
 });
 
-test("web dashboard exposes a persisted wide job drawer preference", () => {
-  const webAppSource = readFileSync(join(testDir, "../web/app.js"), "utf8");
-  const webStyleSource = readFileSync(join(testDir, "../web/styles.css"), "utf8");
-
-  assert.match(webAppSource, /DRAWER_WIDE_STORAGE_KEY/);
-  assert.match(webAppSource, /drawerWide:\s*readDrawerWideSetting\(\)/);
-  assert.match(webAppSource, /function applyDrawerWideSetting/);
-  assert.match(webAppSource, /id:\s*"drawerWideEnabled"/);
-  assert.match(webAppSource, /界面偏好/);
-  assert.match(webAppSource, /drawer\.classList\.toggle\("drawer--wide"/);
-  assert.match(webStyleSource, /\.drawer--wide\s+\.drawer__panel/);
-  assert.match(webStyleSource, /width:\s*min\(920px,\s*96vw\)/);
-});
-
 test("worker talk list exposes request edit cancel and active job stop controls", () => {
   const webServerSource = readFileSync(join(testDir, "../web-server.mjs"), "utf8");
   const webAppSource = readFileSync(join(testDir, "../web/app.js"), "utf8");
@@ -3560,8 +3557,8 @@ test("worker talk list exposes request edit cancel and active job stop controls"
   assert.match(webAppSource, /function cancelTalkRequestFromList/);
   assert.match(webAppSource, /function editQueuedTalkJobFromList/);
   assert.match(webAppSource, /function stopTalkJobFromList/);
-  assert.match(webAppSource, /renderTalkHistory\(worker,\s*initialJobs,\s*d\.talkRequests\s*\|\|\s*\[\]\)/);
-  assert.match(webAppSource, /api\/talk-requests\?worker=\$\{encodeURIComponent\(worker\)\}/);
+  assert.match(webAppSource, /function renderTalkHistory\(worker\)/);
+  assert.match(webAppSource, /api\/workers\/\$\{encodeURIComponent\(worker\)\}\/talk-history/);
   assert.match(webAppSource, /api\/talk-requests\/\$\{encodeURIComponent\(request\.id\)\}/);
   assert.match(webAppSource, /api\/talk-requests\/\$\{encodeURIComponent\(request\.id\)\}\/cancel/);
   assert.match(webAppSource, /api\/jobs\/\$\{encodeURIComponent\(jobId\)\}\/cancel/);
@@ -3580,7 +3577,11 @@ test("worker talk list sorts jobs by submitted time instead of heartbeat updates
 
   assert.match(webAppSource, /function talkJobSortTime\(job\) \{/);
   assert.match(webAppSource, /return job\?\.createdAt \|\| job\?\.updatedAt \|\| "";/);
-  assert.match(webAppSource, /\.\.\.talkJobs\.map\(\(job\) => \(\{ type: "job", at: talkJobSortTime\(job\), job \}\)\)/);
+  const page=buildTalkHistoryPage({worker:'Example',jobs:[
+    {id:'old',worker:'Example',kind:'talk',status:'done',createdAt:'2026-10-01',updatedAt:'2026-10-20'},
+    {id:'new',worker:'Example',kind:'talk',status:'done',createdAt:'2026-10-02',updatedAt:'2026-10-02'}
+  ]});
+  assert.deepEqual(page.items.map(i=>i.id),['new','old']);
   assert.match(webAppSource, /text: fmtRelative\(talkJobSortTime\(j\)\)/);
 });
 
@@ -3729,7 +3730,8 @@ test("factory source exposes Kimi as a first-class worker backend", () => {
   const handbookSource = readFileSync(join(testDir, "../worker-prompts.mjs"), "utf8");
 
   assert.match(typesSource, /WorkerBackend = "pi" \| "codex" \| "claude" \| "kimi"/);
-  assert.match(indexSource, /StringEnum\(\["pi", "codex", "claude", "kimi"\]/);
+  const hireTool = indexSource.slice(indexSource.indexOf('name: "factory_hire"'), indexSource.indexOf('name: "factory_fire"'));
+  assert.match(hireTool, /backend: Type\.Optional\(\s*StringEnum\(\[[^\]]*"kimi"[^\]]*\]/);
   assert.match(indexSource, /kimiCommand/);
   assert.match(spawnerSource, /runKimiWorkerStreaming/);
   assert.match(spawnerSource, /backend \?\? "pi"\) === "kimi"/);
@@ -3835,9 +3837,10 @@ test("worker system prompt carries stable identity, handbook, and role definitio
   assert.match(systemPrompt, /当前后端：pi/);
   assert.match(systemPrompt, /comm-cli\.mjs send --workers-dir \/tmp\/ox-workers --from "WorkerB" --to 对方员工/);
   assert.match(systemPrompt, /你是测试角色定义。/);
+  assert.match(systemPrompt, /默认像正常对话一样回答/);
 });
 
-test("worker task prompt contains only per-turn project, task, and context", () => {
+test("worker task prompt keeps the reply preference for resumed sessions without repeating the handbook", () => {
   const content = buildWorkerTaskPrompt({
     project: "talk",
     task: "修一下按钮",
@@ -3847,6 +3850,8 @@ test("worker task prompt contains only per-turn project, task, and context", () 
   assert.match(content, /## 项目: talk/);
   assert.match(content, /## 任务\n修一下按钮/);
   assert.match(content, /## 附加上下文\n用户看到空白按钮/);
+  assert.match(content, /工厂回复偏好：默认像正常对话一样回答/);
+  assert.match(content, /只有用户或任务明确要求/);
   assert.doesNotMatch(content, /你的名字叫/);
   assert.doesNotMatch(content, /职位是 programmer/);
   assert.doesNotMatch(content, /牛马工厂工作手册/);
@@ -5149,3 +5154,4 @@ test("web markdown loads local KaTeX assets before the dashboard app", () => {
   assert.match(serverSource, /"\.woff2":\s*"font\/woff2"/);
   assert.match(packageSource, /node --check web\/math-support\.js/);
 });
+

@@ -10,8 +10,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
+import { isReturnedReplyImage, replyOwnerJob, replyReturned, validReplyJobId } from "./reply-image-reference.mjs";
 
 export const TALK_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+// Trusted in-process callers may use chunked transports with a larger budget.
+// Existing Web/PC callers keep the 10 MiB default.
+export const TALK_IMAGE_STORAGE_MAX_BYTES = 50 * 1024 * 1024;
 export const TALK_IMAGE_MAX_COUNT = 6;
 export const TALK_IMAGE_ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -106,16 +110,30 @@ function readMetadata(workersDir, id) {
   return metadata;
 }
 
-export function createTalkAttachment(workersDir, {
+export function createTalkAttachment(workersDir, input) {
+  return storeTalkAttachment(workersDir, input, null);
+}
+
+// Local producer only. No upload endpoint accepts a reply owner or a path.
+export function createTalkReplyImage(workersDir, input, job) {
+  if (!validReplyJobId(job?.id) || !job.worker || job.kind !== "talk" || job.status !== "running") {
+    throw new Error("只能为自己正在执行的对话准备回复图片");
+  }
+  return storeTalkAttachment(workersDir, input, { worker: job.worker, jobId: job.id });
+}
+
+function storeTalkAttachment(workersDir, {
   data,
   declaredMimeType,
   originalName,
   now = new Date(),
-} = {}) {
+  maxBytes = TALK_IMAGE_MAX_BYTES,
+} = {}, replyTo) {
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0 || maxBytes > TALK_IMAGE_STORAGE_MAX_BYTES) throw new Error('非法图片大小限制');
   const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
   if (bytes.length === 0) throw new Error("图片内容为空");
-  if (bytes.length > TALK_IMAGE_MAX_BYTES) {
-    throw new Error(`图片过大，单张不能超过 ${TALK_IMAGE_MAX_BYTES / 1024 / 1024} MiB`);
+  if (bytes.length > maxBytes) {
+    throw new Error(`图片过大，单张不能超过 ${maxBytes / 1024 / 1024} MiB`);
   }
   const detectedMimeType = detectImageMime(bytes);
   if (!detectedMimeType) throw new Error("不支持的图片格式，仅支持 PNG、JPEG、WebP、GIF");
@@ -138,6 +156,9 @@ export function createTalkAttachment(workersDir, {
     sha256: createHash("sha256").update(bytes).digest("hex"),
     storageName,
     createdAt: nowIso(now),
+    // Reserve even on older dashboards which only know requestId/boundAt:
+    // never recycle an output image as an unbound user upload.
+    ...(replyTo ? { replyTo, requestId: `reply:${replyTo.jobId}`, boundAt: nowIso(now) } : {}),
   };
   const dir = attachmentsDir(workersDir);
   mkdirSync(dir, { recursive: true });
@@ -166,6 +187,7 @@ export function bindTalkAttachments(workersDir, attachments = [], { requestId, n
   if (!id) throw new Error("requestId 不能为空");
   return attachments.map((attachment) => {
     const current = readMetadata(workersDir, attachment?.id || attachment);
+    if (current.replyTo) throw new Error(`回复图片已绑定到其他请求: ${current.id}`);
     if (current.requestId && current.requestId !== id) {
       throw new Error(`talk attachment 已绑定到其他请求: ${current.id}`);
     }
@@ -190,12 +212,16 @@ export function assertTalkAttachmentsUnbound(workersDir, attachments = []) {
 
 export function talkAttachmentContentPath(workersDir, attachmentId) {
   const metadata = readMetadata(workersDir, attachmentId);
+  if (metadata.replyTo && !isReturnedReplyImage(workersDir, metadata.replyTo.worker, metadata)) {
+    throw new Error("回复图片尚未发布");
+  }
   return join(attachmentsDir(workersDir), metadata.storageName);
 }
 
 export function materializeTalkAttachments(workersDir, attachments = [], { requestId } = {}) {
   return attachments.map((attachment) => {
     const metadata = readMetadata(workersDir, attachment?.id || attachment);
+    if (metadata.replyTo) throw new Error("回复图片不能重新用作提问附件");
     if (requestId && metadata.requestId !== String(requestId)) {
       throw new Error(`talk attachment 绑定请求不一致: ${metadata.id}`);
     }
@@ -327,9 +353,12 @@ export function buildCodexTurnInput(text, attachments = [], mentions = []) {
 export function assertTalkImageBackendSupported(backend, attachments = []) {
   if (!attachments.length) return;
   const normalized = String(backend || "pi").trim().toLowerCase() || "pi";
-  if (normalized === "pi" || normalized === "codex") return;
+  if (normalized === "agy" && process.env.OX_AGY_ACP === "0") {
+    throw new Error("此设备未启用 AGY ACP，当前不能发送图片");
+  }
+  if (normalized === "pi" || normalized === "codex" || normalized === "agy") return;
   const label = normalized === "claude" ? "Claude" : normalized === "kimi" ? "Kimi" : normalized;
-  throw new Error(`${label} 后端第一版暂不支持图片输入，请改用 Pi 或 Codex 员工`);
+  throw new Error(`${label} 后端暂不支持图片输入，请改用 Pi、Codex 或 AGY 员工`);
 }
 
 export function cleanupUnboundTalkAttachments(workersDir, {
@@ -347,10 +376,20 @@ export function cleanupUnboundTalkAttachments(workersDir, {
     try {
       const metadata = JSON.parse(readFileSync(file, "utf8"));
       const createdAt = new Date(metadata.createdAt || 0).getTime();
-      if (metadata.boundAt || !Number.isFinite(createdAt) || now.getTime() - createdAt <= maxAgeMs) continue;
+      if (!Number.isFinite(createdAt) || now.getTime() - createdAt <= maxAgeMs) continue;
+      if (metadata.boundAt && (!metadata.replyTo || metadata.replyConfirmedAt)) continue;
       const safeId = assertAttachmentId(metadata.id);
       const extension = MIME_EXTENSIONS.get(metadata.mimeType);
       if (!extension || metadata.storageName !== `${safeId}${extension}` || name !== `${safeId}.json`) continue;
+      if (metadata.replyTo) {
+        let job;
+        try { job = replyOwnerJob(workersDir, metadata); } catch (e) { if (e.code !== "ENOENT") continue; }
+        if (job && ["queued", "running"].includes(job.status)) continue;
+        if (replyReturned(job, safeId)) {
+          writeMetadata(workersDir, { ...metadata, replyConfirmedAt: nowIso(now) });
+          continue;
+        }
+      }
       const content = join(dir, metadata.storageName);
       rmSync(content, { force: true });
       rmSync(file, { force: true });

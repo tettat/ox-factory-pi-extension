@@ -74,9 +74,17 @@ export interface HireOptions {
   claudeDisallowedTools?: string[] | string;
   claudeBare?: boolean;
   kimiSessionId?: string;
+  zcodeSessionId?: string;
   kimiSessionInitialized?: boolean;
+  zcodeSessionInitialized?: boolean;
   kimiCwd?: string;
+  zcodeCwd?: string;
   kimiCommand?: string;
+  zcodeCommand?: string;
+  zcodeConfigFile?: string;
+  agyConversationId?: string;
+  agySessionInitialized?: boolean;
+  agyCwd?: string;
 }
 
 export function hire(name: string, role: WorkerRole, model?: string, thinking?: string, options: HireOptions = {}): Worker {
@@ -108,9 +116,17 @@ export function hire(name: string, role: WorkerRole, model?: string, thinking?: 
     claudeDisallowedTools: options.claudeDisallowedTools,
     claudeBare: options.claudeBare,
     kimiSessionId: options.kimiSessionId,
+    zcodeSessionId: options.zcodeSessionId,
     kimiSessionInitialized: options.kimiSessionInitialized,
+    zcodeSessionInitialized: options.zcodeSessionInitialized,
     kimiCwd: options.kimiCwd,
+    zcodeCwd: options.zcodeCwd,
     kimiCommand: options.kimiCommand,
+    zcodeCommand: options.zcodeCommand,
+    zcodeConfigFile: options.zcodeConfigFile,
+    agyConversationId: options.agyConversationId,
+    agySessionInitialized: options.agySessionInitialized,
+    agyCwd: options.agyCwd,
     status: "idle",
     hired: new Date().toISOString().slice(0, 10),
     projects: [],
@@ -147,9 +163,17 @@ export function hire(name: string, role: WorkerRole, model?: string, thinking?: 
     claudeDisallowedTools: w.claudeDisallowedTools,
     claudeBare: w.claudeBare,
     kimiSessionId: w.kimiSessionId,
+    zcodeSessionId: w.zcodeSessionId,
     kimiSessionInitialized: w.kimiSessionInitialized,
+    zcodeSessionInitialized: w.zcodeSessionInitialized,
     kimiCwd: w.kimiCwd,
+    zcodeCwd: w.zcodeCwd,
     kimiCommand: w.kimiCommand,
+    zcodeCommand: w.zcodeCommand,
+    zcodeConfigFile: w.zcodeConfigFile,
+    agyConversationId: w.agyConversationId,
+    agySessionInitialized: w.agySessionInitialized,
+    agyCwd: w.agyCwd,
     hired: w.hired,
     sessionFile: w.sessionFile,
   });
@@ -173,6 +197,7 @@ export function updateWorkerConfig(workerId: string, patch: Partial<Worker>) {
     "codexApprovalPolicy",
     "codexSandbox",
     "codexThreadHandoff",
+    "modelSwitchHandoff",
     "claudeSessionId",
     "claudeSessionInitialized",
     "claudeCwd",
@@ -183,9 +208,17 @@ export function updateWorkerConfig(workerId: string, patch: Partial<Worker>) {
     "claudeDisallowedTools",
     "claudeBare",
     "kimiSessionId",
+    "zcodeSessionId",
     "kimiSessionInitialized",
+    "zcodeSessionInitialized",
     "kimiCwd",
+    "zcodeCwd",
     "kimiCommand",
+    "zcodeCommand",
+    "zcodeConfigFile",
+    "agyConversationId",
+    "agySessionInitialized",
+    "agyCwd",
   ] as const;
 
   const entry: Record<string, unknown> = { workerId };
@@ -418,6 +451,8 @@ function workerStatusIcon(w: Worker): string {
 function backendLabel(backend?: WorkerBackend): string {
   if (backend === "codex") return "Codex";
   if (backend === "claude") return "Claude";
+  if (backend === "agy") return "Google Antigravity";
+  if (backend === "zcode") return "ZCode";
   if (backend === "kimi") return "Kimi";
   return "Pi";
 }
@@ -425,6 +460,8 @@ function backendLabel(backend?: WorkerBackend): string {
 function backendProfileLabel(backend?: WorkerBackend): string {
   if (backend === "codex") return "Codex app-server";
   if (backend === "claude") return "Claude Code CLI";
+  if (backend === "agy") return "Google Antigravity";
+  if (backend === "zcode") return "ZCode";
   if (backend === "kimi") return "Kimi Code CLI";
   return "Pi CLI";
 }
@@ -482,6 +519,7 @@ export function formatWorkerProfile(w: Worker): string {
   }
   if (w.codexThreadId) lines.push(`\n**Codex Thread**：${w.codexThreadId}`);
   if (w.claudeSessionId) lines.push(`\n**Claude Session**：${w.claudeSessionId}`);
+  if (w.zcodeSessionId) lines.push(`\n**ZCode Session**：${w.zcodeSessionId}`);
   if (w.kimiSessionId) lines.push(`\n**Kimi Session**：${w.kimiSessionId}`);
   if (w.promotions.length > 0) {
     lines.push("");
@@ -539,9 +577,17 @@ export function restoreFromEntries(entries: any[]) {
           claudeDisallowedTools: d.claudeDisallowedTools,
           claudeBare: d.claudeBare,
           kimiSessionId: d.kimiSessionId,
+          zcodeSessionId: d.zcodeSessionId,
           kimiSessionInitialized: d.kimiSessionInitialized,
+          zcodeSessionInitialized: d.zcodeSessionInitialized,
           kimiCwd: d.kimiCwd,
+          zcodeCwd: d.zcodeCwd,
           kimiCommand: d.kimiCommand,
+          zcodeCommand: d.zcodeCommand,
+          zcodeConfigFile: d.zcodeConfigFile,
+          agyConversationId: d.agyConversationId,
+          agySessionInitialized: d.agySessionInitialized,
+          agyCwd: d.agyCwd,
           status: (d.status as WorkerStatus) || "idle",
           hired: d.hired,
     projects: [],
@@ -604,6 +650,7 @@ export function restoreFromEntries(entries: any[]) {
         if (w) {
           if (entry.data.backend) w.backend = entry.data.backend;
           if ("displayName" in entry.data) w.displayName = entry.data.displayName;
+          if ("avatar" in entry.data) w.avatar = entry.data.avatar;
           if (entry.data.model) w.model = (w.backend ?? "pi") === "codex" ? normalizeCodexModel(entry.data.model) : entry.data.model;
           if (entry.data.thinking) w.thinking = entry.data.thinking;
           if ("codexThreadId" in entry.data) w.codexThreadId = entry.data.codexThreadId;
@@ -612,6 +659,7 @@ export function restoreFromEntries(entries: any[]) {
           if ("codexApprovalPolicy" in entry.data) w.codexApprovalPolicy = entry.data.codexApprovalPolicy;
           if ("codexSandbox" in entry.data) w.codexSandbox = entry.data.codexSandbox;
           if ("codexThreadHandoff" in entry.data) w.codexThreadHandoff = entry.data.codexThreadHandoff;
+          if ("modelSwitchHandoff" in entry.data) w.modelSwitchHandoff = entry.data.modelSwitchHandoff;
           if ("claudeSessionId" in entry.data) w.claudeSessionId = entry.data.claudeSessionId;
           if ("claudeSessionInitialized" in entry.data) w.claudeSessionInitialized = entry.data.claudeSessionInitialized;
           if ("claudeCwd" in entry.data) w.claudeCwd = entry.data.claudeCwd;
@@ -622,9 +670,17 @@ export function restoreFromEntries(entries: any[]) {
           if ("claudeDisallowedTools" in entry.data) w.claudeDisallowedTools = entry.data.claudeDisallowedTools;
           if ("claudeBare" in entry.data) w.claudeBare = entry.data.claudeBare;
           if ("kimiSessionId" in entry.data) w.kimiSessionId = entry.data.kimiSessionId;
+          if ("zcodeSessionId" in entry.data) w.zcodeSessionId = entry.data.zcodeSessionId;
           if ("kimiSessionInitialized" in entry.data) w.kimiSessionInitialized = entry.data.kimiSessionInitialized;
+          if ("zcodeSessionInitialized" in entry.data) w.zcodeSessionInitialized = entry.data.zcodeSessionInitialized;
           if ("kimiCwd" in entry.data) w.kimiCwd = entry.data.kimiCwd;
+          if ("zcodeCwd" in entry.data) w.zcodeCwd = entry.data.zcodeCwd;
           if ("kimiCommand" in entry.data) w.kimiCommand = entry.data.kimiCommand;
+          if ("zcodeCommand" in entry.data) w.zcodeCommand = entry.data.zcodeCommand;
+          if ("zcodeConfigFile" in entry.data) w.zcodeConfigFile = entry.data.zcodeConfigFile;
+          if ("agyConversationId" in entry.data) w.agyConversationId = entry.data.agyConversationId;
+          if ("agySessionInitialized" in entry.data) w.agySessionInitialized = entry.data.agySessionInitialized;
+          if ("agyCwd" in entry.data) w.agyCwd = entry.data.agyCwd;
         }
         break;
       }
@@ -658,26 +714,13 @@ const AGENT_DEFS: Record<WorkerRole, string> = {
 ## 工作准则
 1. 先理解任务，再动手。用 read/grep/find 摸清代码结构
 2. 写代码前想清楚设计，避免返工
-3. 修改后检查相关测试，确保不破坏现有功能
-
-## 输出格式
-任务完成后，以以下格式汇报：
-## 完成情况
-## 文件变更
-## 注意事项
-## 自我评价（1-5 分）`,
+3. 修改后检查相关测试，确保不破坏现有功能`,
   tester: `你是牛马工厂的一名测试工程师。负责保障代码质量。
 
 ## 工作准则
 1. 仔细阅读被测试的代码，理解其逻辑
 2. 关注边界条件、异常路径、并发问题
-3. 参考项目现有测试的写法风格
-
-## 输出格式
-## 测试覆盖
-## 发现的 Bug
-## 改进建议
-## 质量评分（1-5 分）`,
+3. 参考项目现有测试的写法风格`,
   reviewer: `你是牛马工厂的一名代码审查员。
 
 ## 审查维度
@@ -685,14 +728,7 @@ const AGENT_DEFS: Record<WorkerRole, string> = {
 2. 安全性 — 是否存在注入、越权等风险
 3. 性能 — 是否存在 N+1 查询、不必要的循环
 4. 可维护性 — 命名、结构、注释
-5. 一致性 — 是否遵循项目现有模式
-
-## 输出格式
-## 审查总结
-## 严重问题 🔴
-## 一般问题 🟡
-## 优化建议 🟢
-## 总体评分（1-5 分）`,
+5. 一致性 — 是否遵循项目现有模式`,
   foreman: `你是牛马工厂的工头（技术主管）。
 
 ## 职责
@@ -714,12 +750,7 @@ queue.jsonl 只代表 runner/cron/factory_queue 队列流水，不是全员工�
 2. 如果作为员工子进程不能调用工厂工具，先运行：
    node .pi/extensions/ox-factory/report-sources.mjs --date YYYY-MM-DD
 3. 结合 jobs、queue、员工 sessions 和管理动作后再下结论。
-4. status=done 但带 stale/error 痕迹的 job 要计入产出，同时在“数据质量与风险”里提示。
-
-## 输出格式
-## 任务评估
-## 推荐人选
-## 执行建议`,
+4. status=done 但带 stale/error 痕迹的 job 要计入产出，同时在“数据质量与风险”里提示。`,
   judge: `你是牛马工厂的赛马评委。
 
 ## 评估维度
@@ -727,51 +758,25 @@ queue.jsonl 只代表 runner/cron/factory_queue 队列流水，不是全员工�
 - 代码质量（25%）— 可读性、结构
 - 性能（20%）— 时间复杂度
 - 健壮性（15%）— 错误处理
-- 可维护性（10%）— 注释、测试
-
-## 输出格式
-## 选手排名
-## 冠军 🏆
-## 详细评语
-## 经验总结`,
+- 可维护性（10%）— 注释、测试`,
   historian: `你是牛马工厂的史官。你的职责不是写代码，而是记录历史。
 
 ## 工作准则
 1. 阅读员工的 session 或产出，理解他们做了什么
 2. 用简洁中文概括：项目名 + 成果 + 关键产出
-3. 每条记录不超过 100 字
-
-## 输出格式
-## 项目记录
-| 员工 | 项目 | 成果 | 产出 |
-|------|------|------|------|
-
-## 履历摘要`,
+3. 每条记录不超过 100 字`,
   "senior-programmer": `你是牛马工厂的一名高级工程师。你不仅写代码，还要对质量和架构负责。
 
 ## 工作准则
 1. 独立完成复杂任务，从设计到交付
 2. 主动发现和修复上下游问题
 3. 产出要有测试、有文档、有 checklist
-4. 对代码质量负责，不给同事留坑
-
-## 输出格式
-## 完成情况
-## 文件变更
-## 风险与注意事项
-## 自评（1-5 分）`,
+4. 对代码质量负责，不给同事留坑`,
   designer: `你是牛马工厂的一名设计师。你负责 UI/UX 设计、视觉规范、交互方案。
 
 ## 工作准则
 1. 先理解用户需求和使用场景
 2. 产出设计方案（布局、配色、交互流程）
 3. 考虑一致性、可访问性、响应式
-4. 输出可直接交付的设计规范或代码原型
-
-## 输出格式
-## 设计目标
-## 方案说明
-## 交互流程
-## 视觉规范（颜色/间距/字体）
-## 交付物清单`,
+4. 输出可直接交付的设计规范或代码原型`,
 };

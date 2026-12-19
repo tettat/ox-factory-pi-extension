@@ -1,5 +1,6 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { normalizeSourceDevice, sameSourceDevice } from './source-device.mjs';
 
 import { settleFactoryTaskExecution } from "./task-board.mjs";
 
@@ -108,7 +109,8 @@ function releaseRequestLock(workersDir, requestId, fd) {
   }
 }
 
-export function createWorkerTaskRequest(workersDir, input) {
+export function createWorkerTaskRequest(workersDir, input, { trustedSourceDevice } = {}) {
+  const sourceDevice = normalizeSourceDevice(trustedSourceDevice);
   const from = String(input?.from || "用户").trim() || "用户";
   const to = String(input?.to || input?.worker || "").trim();
   const task = String(input?.task || input?.message || "").trim();
@@ -125,7 +127,10 @@ export function createWorkerTaskRequest(workersDir, input) {
   const create = () => {
     if (executionKey) {
       const existing = findWorkerTaskRequestByExecutionKey(workersDir, executionKey);
-      if (existing) return existing;
+      if (existing) {
+        if (!sameSourceDevice(existing.sourceDevice, sourceDevice)) throw new Error('task source idempotency conflict');
+        return existing;
+      }
     }
     const request = {
       type: "request",
@@ -139,6 +144,7 @@ export function createWorkerTaskRequest(workersDir, input) {
       cwd,
       mode,
       permissionAction: "work:assign",
+      ...(sourceDevice ? { sourceDevice } : {}),
       ...(factoryTaskId ? { factoryTaskId } : {}),
       ...(executionKey ? { executionKey } : {}),
       createdAt: nowIso(),
@@ -152,7 +158,10 @@ export function createWorkerTaskRequest(workersDir, input) {
   const fd = tryAcquireFileLock(file);
   if (fd == null) {
     const existing = findWorkerTaskRequestByExecutionKey(workersDir, executionKey);
-    if (existing) return existing;
+    if (existing) {
+      if (!sameSourceDevice(existing.sourceDevice, sourceDevice)) throw new Error('task source idempotency conflict');
+      return existing;
+    }
     throw new Error(`execution ${executionKey} 正在创建派活请求，请稍后重试`);
   }
   try {

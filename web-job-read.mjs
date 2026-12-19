@@ -1,4 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { StringDecoder } from 'node:string_decoder';
+import { BudgetCache } from './budget-cache.mjs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, openSync, closeSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 function nowIso() {
@@ -40,7 +42,7 @@ const NON_NOTIFY_EVENT_TYPES = new Set([
   "recovered",
 ]);
 
-const jobEventCursorCache = new Map();
+const jobEventCursorCache = new BudgetCache({ maxEntries: 8192, maxBytes: 2 * 1024 * 1024, weight: () => 256 });
 
 function isNotifiableJobEvent(event) {
   if (!event?.type) return false;
@@ -48,52 +50,36 @@ function isNotifiableJobEvent(event) {
 }
 
 export function jobEventCursor(job) {
-  if (!job?.eventFile || !existsSync(job.eventFile)) {
-    return {
-      eventOffset: 0,
-      lastEventAt: job?.updatedAt || job?.createdAt || null,
-    };
-  }
-  let stat;
-  try {
-    stat = statSync(job.eventFile);
-  } catch {
-    return {
-      eventOffset: 0,
-      lastEventAt: job?.updatedAt || job?.createdAt || null,
-    };
-  }
-  const cached = jobEventCursorCache.get(job.eventFile);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
-    return cached.cursor;
-  }
-
-  const lines = readFileSync(job.eventFile, "utf8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  let eventOffset = 0;
-  let lastEvent = null;
-  for (const line of lines) {
-    try {
-      const event = JSON.parse(line);
-      if (!isNotifiableJobEvent(event)) continue;
-      eventOffset += 1;
-      lastEvent = event;
-    } catch {
-      // Ignore malformed legacy event lines for unread purposes.
-    }
-  }
-  const cursor = {
-    eventOffset,
-    lastEventAt: lastEvent?.time || job.updatedAt || job.createdAt || null,
+  const fallback = { eventOffset: 0, lastEventAt: job?.updatedAt || job?.createdAt || null };
+  if (!job?.eventFile || !existsSync(job.eventFile)) return fallback;
+  let stat; try { stat = statSync(job.eventFile); } catch { return fallback; }
+  let state = jobEventCursorCache.get(job.eventFile);
+  if (state && state.size === stat.size && state.mtimeMs === stat.mtimeMs) return state.cursor;
+  if (!state || state.ino !== stat.ino || stat.size < state.byte || (stat.size === state.size && stat.mtimeMs !== state.mtimeMs))
+    state = { ino: stat.ino, byte: 0, eventOffset: 0, lastEventAt: null };
+  const consume = (line, target) => {
+    try { const event = JSON.parse(line); if (isNotifiableJobEvent(event)) { target.eventOffset++; target.lastEventAt = event.time || target.lastEventAt; } } catch {}
   };
-  jobEventCursorCache.set(job.eventFile, {
-    size: stat.size,
-    mtimeMs: stat.mtimeMs,
-    cursor,
-  });
-  return cursor;
+  const fd = openSync(job.eventFile,'r'), chunk = Buffer.allocUnsafe(64 * 1024), decoder = new StringDecoder('utf8');
+  let position = state.byte, pending = '';
+  try {
+    while (position < stat.size) {
+      const n = readSync(fd, chunk, 0, Math.min(chunk.length, stat.size-position), position); if (!n) break;
+      position += n; pending += decoder.write(chunk.subarray(0,n));
+      let end, start = 0;
+      while ((end = pending.indexOf('\n',start)) >= 0) {
+        const line = pending.slice(start,end); start = end+1; state.byte += Buffer.byteLength(line,'utf8')+1;
+        consume(line,state);
+      }
+      pending = pending.slice(start);
+    }
+  } finally { closeSync(fd); }
+  // A valid non-LF legacy tail is an overlay, not a committed checkpoint.
+  const overlay = { eventOffset: state.eventOffset, lastEventAt: state.lastEventAt };
+  if (pending.trim()) consume(pending,overlay);
+  state.size = stat.size; state.mtimeMs = stat.mtimeMs;
+  state.cursor = { eventOffset: overlay.eventOffset, lastEventAt: overlay.lastEventAt || fallback.lastEventAt };
+  jobEventCursorCache.set(job.eventFile,state); return state.cursor;
 }
 
 export function readWebJobReadState(workersDir) {
@@ -109,15 +95,17 @@ export function readWebJobReadState(workersDir) {
 }
 
 export function markWebJobRead(workersDir, job, { readBy = "web" } = {}) {
-  const cursor = jobEventCursor(job);
+  return markJobSnapshotRead(workersDir, job, jobEventCursor(job), { readBy });
+}
+
+export function markJobSnapshotRead(workersDir, job, cursor, { readBy = "web", readAt = nowIso() } = {}) {
   const event = {
     type: "read",
     jobId: job.id,
     worker: job.worker || null,
     eventOffset: cursor.eventOffset,
     lastEventAt: cursor.lastEventAt,
-    status: job.status || "",
-    readAt: nowIso(),
+    readAt,
     readBy,
   };
   appendJsonl(webJobReadFile(workersDir), event);
@@ -134,9 +122,6 @@ export function buildWorkerJobUnreadSummary(workersDir, jobs = []) {
     if (!byWorker.has(name)) {
       byWorker.set(name, {
         worker: name,
-        finishedUnreadJobs: 0,
-        activeJobs: 0,
-        queuedJobs: 0,
         unreadJobs: 0,
         unreadEvents: 0,
         lastUnreadAt: null,
@@ -164,14 +149,10 @@ export function buildWorkerJobUnreadSummary(workersDir, jobs = []) {
     const readOffset = Number(read?.eventOffset || 0);
     const unreadEvents = Math.max(0, Number(cursor.eventOffset || 0) - readOffset);
     const unread = unreadEvents > 0;
-    const terminal = ["done", "failed", "aborted", "stale"].includes(job.status);
-    // Legacy read markers have no status: retain their event-based read state.
-    const finishedUnread = terminal && (unread || !read || (read.status !== undefined && read.status !== job.status));
     const item = {
       jobId: job.id,
       worker: job.worker || "",
       unread,
-      finishedUnread,
       unreadEvents,
       eventOffset: cursor.eventOffset,
       readOffset,
@@ -181,9 +162,6 @@ export function buildWorkerJobUnreadSummary(workersDir, jobs = []) {
     };
     byJob.set(job.id, item);
     const workerState = ensureWorker(job.worker || "");
-    if (finishedUnread) workerState.finishedUnreadJobs += 1;
-    if (["running", "orphan-running"].includes(job.status)) workerState.activeJobs += 1;
-    if (job.status === "queued") workerState.queuedJobs += 1;
     if (unread) {
       workerState.unreadJobs += 1;
       workerState.unreadEvents += unreadEvents;
@@ -204,7 +182,7 @@ export function markWorkerJobsRead(workersDir, jobs = [], { readBy = "web" } = {
   for (const job of jobs || []) {
     if (!job?.id) continue;
     const unread = summary.byJob.get(job.id);
-    if (!unread?.unread && !unread?.finishedUnread) continue;
+    if (!unread?.unread) continue;
     unreadEvents += Number(unread.unreadEvents || 0);
     reads.push(markWebJobRead(workersDir, job, { readBy }));
   }

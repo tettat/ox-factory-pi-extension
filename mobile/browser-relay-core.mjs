@@ -41,9 +41,14 @@ export class BrowserRoom {
       if (m?.type === 'ping') { this.send(p, { type: 'pong' }); return; }
       if (p.meta.kind === 'agent') {
         const phone = this.active('phone');
+        if(m?.type==='mirrorDirty'){
+          if(phone && phone.meta.role!=='viewer' && m.peer===phone.meta.connectionId && phone.meta.view && m.view===phone.meta.view)this.send(phone,{type:'mirrorDirty',view:m.view});
+          return;
+        }
         if (m?.type !== 'reply' || !phone || m.peer !== phone.meta.connectionId || typeof m.id !== 'string') return;
         const pending = phone.meta.pending || [];
-        if (!pending.some(x => x.id === m.id)) return;
+        const req=pending.find(x=>x.id===m.id);if(!req)return;
+        if(req.open && m.ok===true) phone.meta.view=req.open;
         phone.meta.pending = pending.filter(x => x.id !== m.id); this.save(phone);
         this.send(phone, { type: 'reply', id: m.id, ...(m.ok === true ? { ok: true, data: m.data } : { ok: false, error: String(m.error || 'BROWSER_OPERATION_FAILED').slice(0, 100) }) });
         return;
@@ -55,7 +60,13 @@ export class BrowserRoom {
       if (p.meta.pending.length >= 4) throw Error('BROWSER_BUSY');
       const agent = this.active('agent');
       if (!agent) { this.send(p, { type: 'reply', id: m.id, ok: false, error: 'BROWSER_AGENT_OFFLINE' }); return; }
-      p.meta.pending.push({ id: m.id, at: time }); this.save(p);
+      if(m.action==='mirrorOpen'||m.action==='mirrorClose'){
+        delete p.meta.view;
+        // A delayed acknowledgement for a previous view must not restore its
+        // invalidations once the phone has switched views or closed the page.
+        for(const pending of p.meta.pending)delete pending.open;
+      }
+      p.meta.pending.push({ id: m.id, at: time,...(m.action==='mirrorOpen'?{open:m.view}:{}) }); this.save(p);
       this.send(agent, { type: 'command', peer: p.meta.connectionId, principalId: p.meta.principalId, role: p.meta.role, request: m });
     } catch (e) {
       let id = ''; try { id = JSON.parse(raw)?.id; } catch {}
@@ -65,7 +76,7 @@ export class BrowserRoom {
   }
   disconnected(p) {
     if (p.meta.kind === 'phone') { const agent = this.active('agent'); if (agent) this.send(agent, { type: 'leave', peer: p.meta.connectionId }); }
-    else { if (this.active('agent')) return; const phone = this.active('phone'); if (phone) { phone.meta.pending = []; this.save(phone); this.send(phone, { type: 'agent', online: false }); } }
+    else { if (this.active('agent')) return; const phone = this.active('phone'); if (phone) { phone.meta.pending = []; delete phone.meta.view; this.save(phone); this.send(phone, { type: 'agent', online: false }); } }
   }
   async maintain() {
     await Promise.all(this.peers().map(async p => {

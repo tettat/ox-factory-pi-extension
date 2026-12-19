@@ -1,0 +1,3 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application><activity android:name=".PhoneControlPreviewActivity" android:exported="true" android:label="手机控制隔离验证" /></application>
+</manifest>

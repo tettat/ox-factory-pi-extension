@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.qa/
+build/native/
+# Disposable picker/link acceptance roots must be outside the OS temp dir to exercise the real file policy.
+test/public-nav-fixture-*/
+scripts/public-opening-fixture-*/
+*.log

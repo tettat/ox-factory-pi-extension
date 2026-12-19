@@ -1,5 +1,17 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { readJsonl } from "./jsonl-reader.mjs";
+import { resolve } from 'node:path';
+import { OutsourceWebIndex } from './outsource-web-index.mjs';
+
+const runIndexes = new Map();
+function runIndex(workersDir) {
+  const key = resolve(workersDir);
+  let index = runIndexes.get(key);
+  if (!index) { index = new OutsourceWebIndex(workersDir); runIndexes.set(key, index); }
+  if (runIndexes.size > 8) runIndexes.delete(runIndexes.keys().next().value);
+  return index;
+}
 
 export const OUTSOURCE_DEFAULT_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 export const OUTSOURCE_TERMINAL_STATUSES = new Set(["done", "failed", "cancelled", "stale", "aborted"]);
@@ -16,22 +28,6 @@ function randomId(prefix = "orun") {
 function appendJsonl(file, entry) {
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, `${JSON.stringify(entry)}\n`, "utf8");
-}
-
-function readJsonl(file) {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
 }
 
 function nonEmptyString(value, fallback = "") {
@@ -55,7 +51,7 @@ function normalizeList(value, fallback = []) {
 
 function normalizeBackend(value) {
   const backend = nonEmptyString(value, "pi").toLowerCase();
-  if (!["pi", "codex", "claude", "kimi"].includes(backend)) {
+  if (!["pi", "codex", "claude", "kimi", "zcode", "agy"].includes(backend)) {
     throw new Error(`不支持的外包后端: ${value}`);
   }
   return backend;
@@ -175,6 +171,7 @@ export function normalizeOutsourceProfile(input = {}) {
     codexServerUrl: nonEmptyString(input.codexServerUrl || input.codex_server_url),
     codexApprovalPolicy: normalizeCodexApprovalPolicy(input.codexApprovalPolicy || input.codex_approval_policy),
     codexSandbox: normalizeCodexSandbox(input.codexSandbox || input.codex_sandbox),
+    zcodeConfigFile: nonEmptyString(input.zcodeConfigFile || input.zcode_config_file),
     claudeCommand: nonEmptyString(input.claudeCommand || input.claude_command),
     claudePermissionMode: normalizeClaudePermissionMode(input.claudePermissionMode || input.claude_permission_mode),
     claudeTools: nonEmptyString(input.claudeTools || input.claude_tools),
@@ -188,8 +185,12 @@ export function normalizeOutsourceProfile(input = {}) {
   if (!profile.model) delete profile.model;
   if (!profile.systemPrompt) delete profile.systemPrompt;
   if (!profile.codexServerUrl) delete profile.codexServerUrl;
+  if (backend === "codex" && typeof input.codexFollowFactory === "boolean") {
+    profile.codexFollowFactory = input.codexFollowFactory;
+  }
   if (!profile.codexApprovalPolicy) delete profile.codexApprovalPolicy;
   if (!profile.codexSandbox) delete profile.codexSandbox;
+  if (backend === "codex" && model === "gpt-6.3-astra" && input.codexRuntime === "factory-astra63-exec") profile.codexRuntime = input.codexRuntime;
   if (!profile.claudeCommand) delete profile.claudeCommand;
   if (!profile.claudePermissionMode) delete profile.claudePermissionMode;
   if (!profile.claudeTools) delete profile.claudeTools;
@@ -272,6 +273,7 @@ export function createOutsourceRun(workersDir, input = {}) {
     updatedAt: timestamp,
     wait: input.wait == null ? undefined : Boolean(input.wait),
     background: input.background == null ? undefined : Boolean(input.background),
+    agyResume: input.agyResume || undefined,
     jobId: input.jobId || null,
   };
   appendJsonl(outsourceRunsFile(workersDir), run);
@@ -357,7 +359,7 @@ export function markOutsourceRunsStaleForJob(workersDir, job = {}, reason = "lin
   if (runIds.size === 0) return [];
 
   const terminalIds = new Set();
-  for (const event of events) {
+  for (const event of readJsonl(outsourceRunsFile(workersDir))) {
     const id = runIdForEvent(event);
     if (!runIds.has(id)) continue;
     if (
@@ -392,7 +394,7 @@ function runIdForEvent(event) {
   return event.id || event.runId;
 }
 
-function deriveRun(events) {
+export function deriveRun(events) {
   const created = events.find((event) => event.type === "run_created") || events[0] || {};
   const run = {
     ...created,
@@ -430,6 +432,9 @@ function deriveRun(events) {
         completedAt: event.completedAt || event.createdAt,
         updatedAt: event.completedAt || event.createdAt || run.updatedAt,
       });
+    } else if (event.type === 'usage_corrected') {
+      const usage=normalizeUsage(event.usage || {});
+      Object.assign(run,usage,{usage,usageSource:event.usageSource || '',updatedAt:event.createdAt || run.updatedAt});
     } else if (event.type === "cancelled") {
       Object.assign(run, {
         status: "cancelled",
@@ -467,7 +472,7 @@ function readLinkedJob(workersDir, jobId) {
   }
 }
 
-function mirrorLinkedJobTerminalStatus(workersDir, run) {
+export function mirrorLinkedJobTerminalStatus(workersDir, run) {
   if (!run?.jobId || OUTSOURCE_TERMINAL_STATUSES.has(run.status)) return run;
   const job = readLinkedJob(workersDir, run.jobId);
   if (!job || !LINKED_JOB_TERMINAL_STATUSES.has(job.status)) return run;
@@ -491,26 +496,10 @@ function mirrorLinkedJobTerminalStatus(workersDir, run) {
   };
 }
 
-export function listOutsourceRuns(workersDir, { runId, groupId, profile, profileName, status, requestedBy, limit = 100 } = {}) {
-  const events = readJsonl(outsourceRunsFile(workersDir));
-  const byId = new Map();
-  for (const event of events) {
-    const id = runIdForEvent(event);
-    if (!id) continue;
-    if (!byId.has(id)) byId.set(id, []);
-    byId.get(id).push(event);
-  }
-  const targetProfile = profileName || profile;
-  return [...byId.values()]
-    .map(deriveRun)
-    .map((run) => mirrorLinkedJobTerminalStatus(workersDir, run))
-    .filter((run) => !runId || run.id === runId)
-    .filter((run) => !groupId || run.groupId === groupId)
-    .filter((run) => !targetProfile || run.profileName === targetProfile)
-    .filter((run) => !status || run.status === status)
-    .filter((run) => !requestedBy || run.requestedBy === requestedBy)
-    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
-    .slice(-Math.max(1, Number(limit) || 100));
+export function listOutsourceRuns(workersDir, { includeEvents = true, ...filters } = {}) {
+  const index = runIndex(workersDir);
+  const runs = index.list(filters);
+  return includeEvents ? runs.map(run => index.fullDetail(run.id)) : runs;
 }
 
 export function getOutsourceRun(workersDir, runId) {
@@ -566,16 +555,16 @@ export async function waitForOutsourceRuns(workersDir, { runId, groupId, mode = 
   const selectedMode = mode === "next" ? "next" : "all";
   let observedIds = new Set();
   while (true) {
-    const current = listOutsourceRuns(workersDir, { runId, groupId, limit: 10000 });
+    const current = listOutsourceRuns(workersDir, { runId, groupId, limit: 10000, includeEvents: false });
     for (const run of current) observedIds.add(run.id);
     const observed = current.filter((run) => observedIds.has(run.id));
     const terminal = observed.filter((run) => OUTSOURCE_TERMINAL_STATUSES.has(run.status));
     if (observed.length > 0) {
       if (selectedMode === "next" && terminal.length > 0) {
-        return { status: "completed", mode: selectedMode, runs: observed, completed: terminal };
+        return { status: "completed", mode: selectedMode, runs: observed.map(r => getOutsourceRun(workersDir, r.id)), completed: terminal.map(r => getOutsourceRun(workersDir, r.id)) };
       }
       if (selectedMode === "all" && terminal.length === observed.length) {
-        return { status: "completed", mode: selectedMode, runs: observed, completed: terminal };
+        return { status: "completed", mode: selectedMode, runs: observed.map(r => getOutsourceRun(workersDir, r.id)), completed: terminal.map(r => getOutsourceRun(workersDir, r.id)) };
       }
     }
     if (timeoutLimitMs > 0 && Date.now() - startedAt >= timeoutLimitMs) {

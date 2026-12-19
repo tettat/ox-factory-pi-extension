@@ -1,11 +1,12 @@
 // Short-lived channel tickets reuse Hub sessions and device credentials.
 // Tickets are opaque, single-connection bearer secrets, never URL parameters.
-import { Fault, hash, token, fields, ROLES } from './protocol.mjs';
+import { Fault, hash, token, fields, ROLES, privateLanHttpOrigin } from './protocol.mjs';
 export const BROWSER_LEASE_MS = 30000;
-export function relayOrigin(value, allowLoopback = false) {
+export function relayOrigin(value, allowLoopback = false, allowInsecureLanOrigin = '') {
   if (!value) return '';
   const u = new URL(value);
-  if (u.origin !== value || u.username || u.password || !(u.protocol === 'https:' || (allowLoopback && u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname)))) throw new Error('Browser relay must be an exact HTTPS origin');
+  const privateLan = value === allowInsecureLanOrigin && privateLanHttpOrigin(value);
+  if (u.origin !== value || u.username || u.password || !(u.protocol === 'https:' || privateLan || (allowLoopback && u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname)))) throw new Error('Browser relay must be HTTPS or the explicitly configured private LAN origin');
   return u.origin;
 }
 export function createBrowserTickets({ state, persist, now = Date.now, relay = '' }) {

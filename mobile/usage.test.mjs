@@ -20,7 +20,7 @@ function setup(t) {
   };
   const adapter = createFactoryAdapter({ workersDir, stateDir: join(root, 'state'), grants: () => grants, registry, factoryFetch, now: () => now });
   const command = body => { const action = 'usage.read', clean = validateAction(action, body); return { id: randomUUID(), action, body: clean, digest: commandDigest(action, clean), principalId: 'owner_fixture', role: 'viewer', expiresAt: now + 60000 }; };
-  return { adapter, command, calls, grants, advance: () => { now += 16000; } };
+  return { adapter, command, calls, grants, advance: (ms = 61000) => { now += ms; } };
 }
 
 test('usage protocol accepts only bounded read ranges and real calendar dates', () => {
@@ -38,6 +38,7 @@ test('usage reads existing factory endpoints and forwards aggregates without dup
 test('usage cache is bounded in time and never skips current local authorization', async t => {
   const f = setup(t);
   await f.adapter.execute(f.command({})); await f.adapter.execute(f.command({})); assert.equal(f.calls.length, 2);
+  f.advance(59000); await f.adapter.execute(f.command({})); assert.equal(f.calls.length, 2);
   f.advance(); await f.adapter.execute(f.command({})); assert.equal(f.calls.length, 4);
   f.grants.owner_fixture.revoked = true;
   await assert.rejects(f.adapter.execute(f.command({})), e => e.code === 'LOCAL_GRANT_DENIED'); assert.equal(f.calls.length, 4);

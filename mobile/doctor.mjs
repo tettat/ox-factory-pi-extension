@@ -3,19 +3,20 @@ import { join } from 'node:path';
 import { readJson } from './store.mjs';
 import { validateHubUrl } from './connector.mjs';
 import { inspectProcessLock, inspectConnectorHealth } from './runtime-health.mjs';
+import { createFactoryReader } from './factory-reader.mjs';
 
 export async function inspectMobileState(dir, { fetchImpl = fetch, now = Date.now, probe } = {}) {
   const hub = readJson(join(dir, 'hub-config.json'), null), connector = readJson(join(dir, 'connector-config.json'), null);
   const report = { checkedAt: new Date(now()).toISOString(), scope: 'configured-services-only',
     hubConfigured: !!hub, connectorConfigured: !!connector,
     factoryPresent: !!connector && existsSync(connector.workersDir),
-    hubReachable: false, factoryReachable: false, pushConfigured: existsSync(join(dir, 'push-private.json')),
+    hubReachable: false, factoryReachable: false, factorySource: null, pushConfigured: existsSync(join(dir, 'push-private.json')),
     hubRuntime: hub ? inspectProcessLock(join(dir, 'hub.lock'), { probe }) : null,
     connectorRuntime: null, ready: false, issues: [] };
   // Validate every target before issuing any request. No auth headers are sent.
-  if (hub) validateHubUrl(hub.origin, hub.allowInsecureLoopback);
+  if (hub) validateHubUrl(hub.origin, hub.allowInsecureLoopback, hub.allowInsecureLanOrigin);
   if (connector) {
-    validateHubUrl(connector.hub, connector.allowInsecureLoopback);
+    validateHubUrl(connector.hub, connector.allowInsecureLoopback, connector.allowInsecureLanOrigin);
     const url = new URL(connector.factoryUrl);
     if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
         || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('Factory must remain a loopback HTTP origin');
@@ -32,7 +33,9 @@ export async function inspectMobileState(dir, { fetchImpl = fetch, now = Date.no
   if (hub && connector && hub.origin !== connector.hub) report.issues.push('HUB_TARGET_MISMATCH');
   if (connector) {
     try {
-      report.factoryReachable = (await fetchImpl(new URL('/api/health', connector.factoryUrl), { redirect: 'error', signal: AbortSignal.timeout(5000) })).ok;
+      const { value, source } = await createFactoryReader({ workersDir: connector.workersDir, factoryUrl: connector.factoryUrl, factoryFetch: fetchImpl, probe }).read('/api/health', 5000);
+      report.factoryReachable = source === 'unified-kernel' || value?.service === 'ox-factory-web-dashboard' || (!value?.service && value?.ok === true);
+      if (report.factoryReachable) report.factorySource = source;
     } catch {}
     const lock = inspectProcessLock(join(connector.stateDir, 'connector.lock'), { probe });
     report.connectorRuntime = { lock, health: inspectConnectorHealth(connector, lock, { now }) };

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "file-reader-example",
+  "name": "文件小助手",
+  "settings": [
+    { "id": "assistant", "title": "文件解读模型", "type": "model" }
+  ],
+  "capabilities": ["files.selectedText", "ai.run"],
+  "contributes": {
+    "fileActions": [
+      { "id": "summarize", "title": "总结这个文件", "for": "text" },
+      { "id": "questions", "title": "列出关键问题", "for": "text" }
+    ]
+  },
+  "commands": {
+    "summarize": [
+      { "tool": "files.askAI", "input": { "modelSetting": "assistant", "instruction": "请用中文总结文档：先用一句话概括，再列三条内文支持的要点。若资料不够，请直接说明。" } }
+    ],
+    "questions": [
+      { "tool": "files.askAI", "input": { "modelSetting": "assistant", "instruction": "请列出阅读这份文档最值得追问的三个问题，并说明每个问题对应哪段内容。" } }
+    ]
+  }
+}

@@ -1,15 +1,29 @@
 #!/usr/bin/env node
+import { listDeviceConnectors } from "./device-connectors.mjs";
+import { isLocalPermissionControl, mutateWebPermissions, isWebEditableGrant, WEB_PERMISSION_ACTIONS } from './web-permissions.mjs';
+import { cancelModelSwitch, pendingModelSwitches, readModelSwitch, requestModelSwitch } from './model-switch.mjs';
+import { describeProjectOverview, resolveOverviewAsset, setProjectOverview } from './project-overview.mjs';
+import { buildTalkHistoryPage, actualTalkDelivery } from './talk-history.mjs';
+import { normalizeTokens } from './token-usage.mjs';
+import { jobUsageForDate } from './token-usage-journal.mjs';
 import { peerRequest, pcConnectorStatus, isLocalPeerRequest } from './device-peer-client.mjs';
+import { AGY_HEADLESS_BLOCKED, isAgyHeadlessPermissionDenial } from "./agy-backend.mjs";
 import { readPublicConversation } from './public-conversation.mjs';
+import { readWebTokens, peekWebTokenReport } from './token-web-reader.mjs';
+import { freemem, totalmem } from 'node:os';
+import { resourcePolicy } from './resource-admission.mjs';
+import { readJobReasoning } from './job-reasoning.mjs';
+import { readWorkerAttention, workerAttention, decorateWorkerAttention, setWorkerAttention } from './worker-attention.mjs';
 import { estimateApiCost, readApiPrices, summarizeApiCosts } from "./api-cost.mjs";
 // 牛马工厂本地 Web 协作驾驶舱
 // ---------------------------------------------------------------------------
 // 目标：把 .pi/workers/ 下的工厂运行数据聚合成一个本地仪表盘。
-// 边界：读优先；Web talk/control 只写 intent，由 Pi 主进程接管执行。不写权限 / 不 apply 主 agent 压缩 / 不扫全局 session。
+// 边界：读优先；Web talk/control 写 intent；本机权限页仅管理通信/派活授权。不 apply 主 agent 压缩 / 不扫全局 session。
 // 数据：复用 jobs / comm / token-report / report-context / compaction 现有模块。
 // ---------------------------------------------------------------------------
 
 import { createServer } from "node:http";
+import { listOutsourceWebRuns, getOutsourceWebRun } from "./outsource-web-reader.mjs";
 import { existsSync, readFileSync, readdirSync, statSync, watch as watchFs } from "node:fs";
 import { extname, isAbsolute, join, resolve, dirname, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,6 +31,9 @@ import { cachedHubState, fetchHubState, findRemoteWorker, mergeHubWorkers, saveH
 
 import {
   listJobs,
+  listHealthyJobs,
+  withJobListReadTolerance,
+  getJobListReadWarnings,
   readJob,
   tailJobEvents,
   latestReplyFromEvents,
@@ -93,7 +110,6 @@ import {
 import {
   listOutsourceProfiles,
   getOutsourceProfile,
-  listOutsourceRuns,
   getOutsourceRun,
   OUTSOURCE_TERMINAL_STATUSES,
 } from "./outsource-agents.mjs";
@@ -133,6 +149,9 @@ const VERSION = "phase-1-0.1.0";
 const REPO_ROOT = resolve(__dirname, "..", "..", "..");
 const QUALITY_CACHE_TTL_MS = 30_000;
 const JOB_DETAIL_REPLY_MAX_CHARS = 200_000;
+// Worker talk is still bounded at the transport layer.  This is deliberately
+// route-specific: task/control endpoints retain readJsonBody's 64 KiB default.
+const TALK_REQUEST_BODY_MAX_BYTES = 8 * 1024 * 1024;
 const qualityMetricsCache = new Map();
 
 // ---------------------------------------------------------------------------
@@ -243,6 +262,10 @@ export function computeReliableElapsedMs(run, finishedInfo = {}) {
 // Helpers
 // ---------------------------------------------------------------------------
 function jsonResponse(res, status, body) {
+  const warnings = getJobListReadWarnings();
+  if (status < 400 && warnings?.length && body && !Array.isArray(body)) {
+    body = { ...body, dataWarnings: { corruptJobs: warnings } };
+  }
   const payload = JSON.stringify(body, null, 2);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -263,6 +286,7 @@ function eventTopicsForPath(file = "") {
   if (value.includes("task")) ["tasks", "task-requests", "projects"].forEach((topic) => topics.add(topic));
   if (value.includes("project") || value.includes("responsibilit")) topics.add("projects");
   if (value.includes("permission")) topics.add("permissions");
+  if (value.includes('worker-attention')) ['workers', 'notifications'].forEach(topic => topics.add(topic));
   if (value.includes("outsource")) topics.add("outsource");
   if (value.includes("session") || value.includes("registr")) topics.add("workers");
   if (topics.size === 1) topics.add("workers");
@@ -280,11 +304,12 @@ export function createFactoryEventBroker({ workersDir, watch = true } = {}) {
   const publish = (topics, detail = {}) => {
     const data = JSON.stringify({ id: ++sequence, topics: [...new Set(topics || [])], at: new Date().toISOString(), ...detail });
     for (const res of [...clients]) {
-      try { res.write(`id: ${sequence}\nevent: factory\ndata: ${data}\n\n`); }
+      try { if (res.write(`id: ${sequence}\nevent: factory\ndata: ${data}\n\n`) === false) { clients.delete(res); res.end(); } }
       catch { clients.delete(res); }
     }
   };
   const queue = (file) => {
+    if (/\.tmp$|\.job-list-version$|\.guard(?:[\\/]|$)/.test(String(file))) return;
     if (file) pendingFiles.add(String(file).replace(/\\/g, "/"));
     for (const topic of eventTopicsForPath(file)) pendingTopics.add(topic);
     if (flushTimer) return;
@@ -299,6 +324,7 @@ export function createFactoryEventBroker({ workersDir, watch = true } = {}) {
     flushTimer.unref?.();
   };
   const handle = (req, res) => {
+    if (clients.size >= 64) { res.writeHead(503, { 'retry-after': '15' }); res.end(); return; }
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform",
       connection: "keep-alive", "x-accel-buffering": "no", "access-control-allow-origin": "*",
@@ -396,6 +422,9 @@ function summarizeJobForOverview(job) {
     kind: job.kind || "",
     project: job.project || "",
     displayChannel: job.displayChannel || "",
+    deliveryMode: job.deliveryMode || null,
+    actualDelivery: actualTalkDelivery(job),
+    steerDelivery: job.steerDelivery || null,
     source: job.source || "",
     assignedBy: job.assignedBy || "",
     returnTo: job.returnTo || "",
@@ -652,47 +681,12 @@ export function buildWorkersView(workersDir, jobs, tokenReport, messages, regist
   const names = allNames;
   const unreadJobs = buildWorkerJobUnreadSummary(workersDir, jobs || []);
   const talkRequests = listWebTalkRequests(workersDir, { limit: 10000 });
-  const messageEvents = safeReadJsonl(messagesFile(workersDir));
   const tokenMap = new Map((tokenReport?.workers || []).map((t) => [t.worker, t]));
   const responsibilityMap = new Map();
   for (const responsibility of listWorkerResponsibilities(workersDir)) {
     const list = responsibilityMap.get(responsibility.worker) || [];
     list.push(responsibility);
     responsibilityMap.set(responsibility.worker, list);
-  }
-  const messageReads = new Map();
-  for (const event of messageEvents) {
-    if (event.type !== "read" || !event.worker || !event.messageId) continue;
-    const reads = messageReads.get(event.worker) || new Set();
-    reads.add(event.messageId);
-    messageReads.set(event.worker, reads);
-  }
-  const messageStats = new Map();
-  function ensureMessageStats(worker) {
-    const key = String(worker || "").trim();
-    if (!key) return null;
-    if (!messageStats.has(key)) messageStats.set(key, { unread: 0, lastMessageAt: null });
-    return messageStats.get(key);
-  }
-  function bumpMessageAt(worker, at) {
-    const stats = ensureMessageStats(worker);
-    if (!stats || !at) return;
-    if (!stats.lastMessageAt || String(at).localeCompare(String(stats.lastMessageAt)) > 0) stats.lastMessageAt = at;
-  }
-  for (const event of messageEvents) {
-    if (event.type !== "message" || !event.id) continue;
-    const at = event.createdAt || null;
-    if (event.from && event.from !== "*") bumpMessageAt(event.from, at);
-    if (event.to === "*") {
-      for (const name of names) {
-        if (name === event.from) continue;
-        bumpMessageAt(name, at);
-        if (!messageReads.get(name)?.has(event.id)) ensureMessageStats(name).unread += 1;
-      }
-    } else if (event.to) {
-      bumpMessageAt(event.to, at);
-      if (!messageReads.get(event.to)?.has(event.id)) ensureMessageStats(event.to).unread += 1;
-    }
   }
   const requestAtByWorker = new Map();
   for (const request of talkRequests) {
@@ -716,12 +710,11 @@ export function buildWorkersView(workersDir, jobs, tokenReport, messages, regist
     const regInfo = reg.get(name) || {};
     const status = regInfo.status === "vacation" ? "vacation" : pickStatus(jobsForWorker);
     const token = tokenMap.get(name);
-    const messageStat = messageStats.get(name) || {};
-    const unread = messageStat.unread || 0;
+    const unread = 0; // Staff inbox belongs to the employee, never to the dashboard user.
     const unreadJobState = unreadJobs.byWorker.get(name) || {};
     const unreadJobUpdates = unreadJobState.unreadJobs || 0;
     const unreadJobEvents = unreadJobState.unreadEvents || 0;
-    const unreadCount = unread + unreadJobUpdates;
+    const unreadCount = unreadJobUpdates;
     const responsibilities = responsibilityMap.get(name) || [];
     const lastJobAt = jobsForWorker[0]?.updatedAt || jobsForWorker[0]?.createdAt || null;
     const lastReplyJob = jobsForWorker.find((job) =>
@@ -738,7 +731,6 @@ export function buildWorkersView(workersDir, jobs, tokenReport, messages, regist
         }
       : null;
     const lastInteractionAt = [
-      messageStat.lastMessageAt,
       requestAtByWorker.get(name),
       unreadJobState.lastUnreadAt,
       lastJobAt,
@@ -776,9 +768,6 @@ export function buildWorkersView(workersDir, jobs, tokenReport, messages, regist
           }
         : null,
       lastTalkReply,
-      finishedUnreadJobs: unreadJobState.finishedUnreadJobs || 0,
-      activeJobs: unreadJobState.activeJobs || 0,
-      queuedJobs: unreadJobState.queuedJobs || 0,
       unreadMessages: unread,
       unreadJobUpdates,
       unreadJobEvents,
@@ -787,8 +776,6 @@ export function buildWorkersView(workersDir, jobs, tokenReport, messages, regist
       lastInteractionAt,
     };
   }).sort((a, b) => {
-    const rank = (worker) => worker.finishedUnreadJobs > 0 ? 2 : worker.activeJobs > 0 ? 1 : 0;
-    if (rank(a) !== rank(b)) return rank(b) - rank(a);
     const aInteraction = String(a.lastInteractionAt || "");
     const bInteraction = String(b.lastInteractionAt || "");
     if (aInteraction || bInteraction) return bInteraction.localeCompare(aInteraction);
@@ -814,6 +801,9 @@ function isTrustedMutationOrigin(req) {
 
 export function buildRouter({ workersDir, eventBroker = null }) {
   return async function handle(req, res) {
+    if ((req.method || "GET").toUpperCase() === "GET" && getJobListReadWarnings() === undefined) {
+      return withJobListReadTolerance(() => handle(req, res));
+    }
     const url = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
@@ -831,15 +821,68 @@ export function buildRouter({ workersDir, eventBroker = null }) {
       res.end();
       return;
     }
-    if (pathname.startsWith('/api/device-peer/')) {
-      if (!isLocalPeerRequest(req, { mutation: method !== 'GET' })) return errorResponse(res, 403, '设备调用仅限本机同源页面');
+    if (method === "GET" && pathname === "/api/connectors") {
+      if (!isLocalPermissionControl(req)) return errorResponse(res,403,"设备连接器当前只在本机查看");
+      const payload = JSON.stringify(listDeviceConnectors(workersDir));
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options":"nosniff" });
+      return res.end(payload);
+    }
+    const overviewRoute = pathname.match(/^\/api\/projects\/([^/]+)\/overview$/);
+    if (overviewRoute && method === 'POST') {
+      if (!isLocalPermissionControl(req, { mutation:true })) return errorResponse(res,403,'挂载修改仅限本机同源页面');
+      try { const body=await readJsonBody(req); const project=setProjectOverview(workersDir,{project:decodeURIComponent(overviewRoute[1]),worker:'用户',overview:body.overview});
+        return jsonResponse(res,200,{ok:true,overview:describeProjectOverview(workersDir,project)});
+      } catch(err) { return errorResponse(res,400,err.code === 'ENOENT' ? '请先在项目概览专用目录生成 HTML 文件，再挂载。' : err.message); }
+    }
+    if (overviewRoute && method === 'GET') {
+      const project=resolveStoredProject(workersDir,decodeURIComponent(overviewRoute[1]));
+      return project ? jsonResponse(res,200,{...describeProjectOverview(workersDir,project),writable:isLocalPermissionControl(req)}) : notFound(res,'项目不存在');
+    }
+    const overviewAsset = pathname.match(/^\/api\/project-overview\/([^/]+)\/(.+)$/);
+    if (overviewAsset && method === 'GET') {
       try {
-        if (method === 'GET' && pathname === '/api/device-peer/status') return jsonResponse(res, 200, pcConnectorStatus(workersDir));
-        if (method === 'GET' && pathname === '/api/device-peer/directory') return jsonResponse(res, 200, await peerRequest(workersDir, 'directory', {}));
-        if (method === 'POST' && pathname === '/api/device-peer/command') return jsonResponse(res, 202, await peerRequest(workersDir, 'peer-command', await readJsonBody(req)));
-        if (method === 'GET' && pathname.startsWith('/api/device-peer/result/')) return jsonResponse(res, 200, await peerRequest(workersDir, 'peer-result', { id: decodeURIComponent(pathname.slice('/api/device-peer/result/'.length)) }));
-      } catch (err) { return errorResponse(res, err.status || 503, err.code || 'HUB_UNAVAILABLE'); }
-      return notFound(res, '设备调用接口不存在');
+        const project=resolveStoredProject(workersDir,decodeURIComponent(overviewAsset[1]));
+        const asset=resolveOverviewAsset(workersDir,project,decodeURIComponent(overviewAsset[2]));
+        res.writeHead(200,{'Content-Type':asset.contentType,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+          'Access-Control-Allow-Origin':'*','Referrer-Policy':'no-referrer',
+          'Content-Security-Policy':"sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; frame-src 'none'"});
+        res.end(readFileSync(asset.path));return;
+      } catch(err) { return notFound(res,'概览资源不存在或不允许访问'); }
+    }
+    if (pathname === '/api/model-switch' && (method === 'GET' || method === 'POST')) {
+      if (!isLocalPermissionControl(req,{mutation:method==='POST'})) return errorResponse(res,403,'模型切换限本机页面');
+      try {
+        const view = ({handoff,...record}) => record;
+        if (method==='POST') {
+          const input=await readJsonBody(req,16*1024);
+          if(input.operation==='cancel')return jsonResponse(res,200,view(cancelModelSwitch(workersDir,input.id)));
+          return jsonResponse(res,202,view(requestModelSwitch(workersDir,getWorkerRegistry(workersDir).get(input.worker),input)));
+        }
+        if (url.searchParams.has('id')) {
+          const r=readModelSwitch(workersDir,url.searchParams.get('id'));
+          return r ? jsonResponse(res,200,view(r)) : notFound(res,'未找到切换请求');
+        }
+        const worker=getWorkerRegistry(workersDir).get(url.searchParams.get('worker'));
+        if(!worker)return notFound(res,'未找到员工');
+        const pending=pendingModelSwitches(workersDir).find(r=>r.worker===worker.id);
+        return jsonResponse(res,200,{backend:worker.backend,model:worker.model,thinking:worker.thinking,
+          codexBound:Boolean(worker.codexThreadId),pending:pending&&view(pending)});
+      }catch(e){return errorResponse(res,400,e.message);}
+    }
+    if (pathname === '/api/worker-attention' && (method === 'GET' || method === 'PATCH')) {
+      const registry = getWorkerRegistry(workersDir);
+      if (method === 'GET') {
+        const state = readWorkerAttention(workersDir);
+        return jsonResponse(res, 200, { workers: [...registry.keys()].map(w => workerAttention(state, w)) });
+      }
+      if (!isLocalPermissionControl(req, { mutation: true })) return errorResponse(res, 403, '关注设置写入仅限本机同源或已认证转发');
+      try { return jsonResponse(res, 200, { ok: true, worker: setWorkerAttention(workersDir, await readJsonBody(req), registry, '用户') }); }
+      catch (error) { return errorResponse(res, 400, error.message); }
+    }
+    if (method === 'POST' && pathname === '/api/permissions') {
+      if (!isLocalPermissionControl(req, { mutation: true })) return errorResponse(res, 403, '权限写入仅限本机同源页面');
+      try { return jsonResponse(res, 200, { ok: true, ...mutateWebPermissions(workersDir, await readJsonBody(req), getWorkerRegistry(workersDir)) }); }
+      catch (err) { return errorResponse(res, err.status || 400, err.message); }
     }
     // POST /api/talk-attachments 接受单张图片原始二进制。
     if (method === "POST" && pathname === "/api/talk-attachments") {
@@ -851,13 +894,23 @@ export function buildRouter({ workersDir, eventBroker = null }) {
         return errorResponse(res, status, "上传图片失败", message);
       }
     }
-    // /api/talk/:worker 与 /api/main-agent/talk 接受 POST；其余仍只 GET
-    if (method === "POST" && pathname.startsWith("/api/talk/")) {
+    if (pathname.startsWith('/api/device-peer/')) {
+      if (!isLocalPeerRequest(req, { mutation: method !== 'GET' })) return errorResponse(res, 403, '设备调用仅限本机同源页面');
       try {
-        const body = await readJsonBody(req);
+        if (method === 'GET' && pathname === '/api/device-peer/status') return jsonResponse(res, 200, pcConnectorStatus(workersDir));
+        if (method === 'GET' && pathname === '/api/device-peer/directory') return jsonResponse(res, 200, await peerRequest(workersDir, 'directory', {}));
+        if (method === 'POST' && pathname === '/api/device-peer/command') return jsonResponse(res, 202, await peerRequest(workersDir, 'peer-command', await readJsonBody(req)));
+        if (method === 'GET' && pathname.startsWith('/api/device-peer/result/')) return jsonResponse(res, 200, await peerRequest(workersDir, 'peer-result', { id: decodeURIComponent(pathname.slice('/api/device-peer/result/'.length)) }));
+      } catch (err) { return errorResponse(res, err.status || 503, err.code || 'HUB_UNAVAILABLE'); }
+      return notFound(res, '设备调用接口不存在');
+    }
+    // /api/talk/:worker 与 /api/main-agent/talk 接受 POST；其余仍只 GET
+    if (method === "POST" && /^\/api\/talk\/[^/]+$/.test(pathname)) {
+      try {
+        const body = await readJsonBody(req, TALK_REQUEST_BODY_MAX_BYTES);
         return await handleTalkMessage(workersDir, res, pathname, body);
       } catch (err) {
-        return errorResponse(res, 400, `读取请求体失败: ${err.message}`);
+        return errorResponse(res, err?.status || 400, `读取请求体失败: ${err.message}`);
       }
     }
     if (method === "POST" && pathname === "/api/main-agent/talk") {
@@ -925,7 +978,7 @@ export function buildRouter({ workersDir, eventBroker = null }) {
         return errorResponse(res, 400, `读取请求体失败: ${err.message}`);
       }
     }
-    if (method === "POST" && pathname.match(/^\/api\/jobs\/[^/]+\/(read|cancel)$/)) {
+    if (method === "POST" && pathname.match(/^\/api\/jobs\/[^/]+\/(read|cancel|steer)$/)) {
       try {
         const body = await readJsonBody(req);
         return await handleJobMutation(workersDir, res, pathname, method, body);
@@ -995,6 +1048,8 @@ export function buildRouter({ workersDir, eventBroker = null }) {
       if (pathname.startsWith("/api/avatars/")) return await handleAvatarAsset(workersDir, res, pathname);
       if (pathname === "/api/overview") return await handleOverview(workersDir, res);
       if (pathname === "/api/workers") return await handleWorkers(workersDir, res);
+      const historyRoute=pathname.match(/^\/api\/workers\/([^/]+)\/talk-history$/);
+      if(historyRoute) return await handleTalkHistory(workersDir,res,decodeURIComponent(historyRoute[1]),url);
       if (pathname.startsWith("/api/workers/")) {
         const name = decodeURIComponent(pathname.slice("/api/workers/".length));
         return await handleWorkerDetail(workersDir, res, name, url);
@@ -1011,7 +1066,7 @@ export function buildRouter({ workersDir, eventBroker = null }) {
       if (pathname === "/api/quality-metrics") return await handleQualityMetrics(workersDir, res, url);
       if (pathname === "/api/notification-settings") return await handleNotificationSettings(workersDir, res);
       if (pathname === "/api/notifications") return await handleNotifications(workersDir, res, url);
-      if (pathname === "/api/permissions") return await handlePermissions(workersDir, res);
+      if (pathname === "/api/permissions") return await handlePermissions(workersDir, req, res);
       if (pathname === "/api/messages") return await handleMessages(workersDir, res, url);
       if (pathname === "/api/factory-tasks" || pathname.startsWith("/api/factory-tasks/")) {
         return await handleFactoryTaskStatus(workersDir, res, pathname, url);
@@ -1033,7 +1088,7 @@ export function buildRouter({ workersDir, eventBroker = null }) {
       if (pathname === "/api/project-doc") return await handleProjectDoc(workersDir, res, url);
       if (pathname.startsWith("/api/projects/")) {
         const id = decodeURIComponent(pathname.slice("/api/projects/".length));
-        return await handleProjectDetail(workersDir, res, id);
+        return await handleProjectDetail(workersDir, res, id, req);
       }
       if (pathname === "/api/schedules") return await handleSchedules(workersDir, res, url);
       if (pathname === "/api/responsibilities") return await handleResponsibilities(workersDir, res, url);
@@ -1045,7 +1100,7 @@ export function buildRouter({ workersDir, eventBroker = null }) {
       if (pathname === "/api/outsource/runs") return await handleOutsourceRuns(workersDir, res, url);
       if (pathname.startsWith("/api/outsource/runs/")) {
         const runId = decodeURIComponent(pathname.slice("/api/outsource/runs/".length));
-        return await handleOutsourceRun(workersDir, res, runId);
+        return await handleOutsourceRun(workersDir, res, runId, url);
       }
       if (pathname.startsWith("/api/")) {
         return jsonResponse(res, 404, {
@@ -1064,20 +1119,44 @@ export function buildRouter({ workersDir, eventBroker = null }) {
   };
 }
 
+function bodyTooLargeError(maxBytes) {
+  const error = new Error(`body too large (>${maxBytes})`);
+  error.code = "BODY_TOO_LARGE";
+  error.status = 413;
+  return error;
+}
+
 async function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let len = 0;
     const chunks = [];
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(error);
+    };
+    const contentLength = Number(req.headers["content-length"] || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      req.on("error", () => {});
+      req.resume();
+      fail(bodyTooLargeError(maxBytes));
+      return;
+    }
     req.on("data", (chunk) => {
+      if (settled) return;
       len += chunk.length;
       if (len > maxBytes) {
-        req.destroy();
-        reject(new Error(`body too large (>${maxBytes})`));
+        fail(bodyTooLargeError(maxBytes));
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       const text = Buffer.concat(chunks).toString("utf8");
       if (!text) return resolve({});
       try {
@@ -1086,7 +1165,8 @@ async function readJsonBody(req, maxBytes = 64 * 1024) {
         reject(new Error("body 不是合法 JSON"));
       }
     });
-    req.on("error", reject);
+    req.on("aborted", () => fail(new Error("请求体读取已中断")));
+    req.on("error", fail);
   });
 }
 
@@ -1141,12 +1221,14 @@ function handleHealth(workersDir, res, eventBroker = null) {
       compactJobTimeline: true,
       mainAgentTalk: true,
       workerTalkRequests: true,
+      workerTalkLongText: true,
       workerTalkImages: true,
       realtimeEvents: Boolean(eventBroker),
     },
     realtimeClients: eventBroker?.clientCount || 0,
     maintenance: maintenanceActive ? maintenance : null,
     timestamp: new Date().toISOString(),
+    resources: { ...process.memoryUsage(), freeSystemBytes: freemem(), totalSystemBytes: totalmem(), lowMemory: freemem() < resourcePolicy().minFreeBytes, uptimeSeconds: Math.round(process.uptime()) },
   });
 }
 
@@ -1155,7 +1237,7 @@ async function handleOverview(workersDir, res) {
   // 并发聚合
   const [jobsAll, tokenReport, compactions, messages, reportCtx] = await Promise.all([
     Promise.resolve(listJobs(workersDir, { limit: 1000 })),
-    Promise.resolve(buildFactoryTokenReport({ workersDir, date: today })),
+    readWebTokens(workersDir, { date: today }).catch(error => ({ workers: [], totals: null, statisticsDeferred: true, statisticsNote: error.message })),
     Promise.resolve(
       readFactoryCompactionShadowRecords(workersDir, { limit: 50 }),
     ),
@@ -1165,7 +1247,8 @@ async function handleOverview(workersDir, res) {
   const jobsToday = jobsAll.filter((j) => localDateString(j.createdAt) === today);
   const projectStrips = buildProjectStrips(workersDir);
   const projectCatalog = listStoredProjects(workersDir, { includeArchived: false });
-  const localWorkers = buildWorkersView(workersDir, jobsAll, tokenReport, messages);
+  const attentionState = readWorkerAttention(workersDir);
+  const localWorkers = buildWorkersView(workersDir, jobsAll, tokenReport, messages).map(w => decorateWorkerAttention(attentionState, w));
   const workers = mergeHubWorkers(localWorkers, cachedHubState(workersDir));
 
   // Job 状态统计
@@ -1191,6 +1274,8 @@ async function handleOverview(workersDir, res) {
   return jsonResponse(res, 200, {
     generatedAt: new Date().toISOString(),
     date: today,
+    statisticsDeferred: Boolean(tokenReport.statisticsDeferred),
+    statisticsNote: tokenReport.statisticsNote || null,
     health,
     totals: {
       workers: workers.length,
@@ -1286,15 +1371,30 @@ function computeHealth({ jobStats, compactions, jobsAll }) {
 async function handleWorkers(workersDir, res) {
   const [jobsAll, tokenReport, messages] = await Promise.all([
     Promise.resolve(listJobs(workersDir, { limit: 1000 })),
-    Promise.resolve(buildFactoryTokenReport({ workersDir, date: localDateString(new Date()) })),
+    Promise.resolve(peekWebTokenReport(workersDir)),
     Promise.resolve(listMessages(workersDir, { worker: "主agent", limit: 200 })),
   ]);
-  const localWorkers = buildWorkersView(workersDir, jobsAll, tokenReport, messages);
+  const attention = readWorkerAttention(workersDir);
+  const localWorkers = buildWorkersView(workersDir, jobsAll, tokenReport, messages).map(w => decorateWorkerAttention(attention, w));
   const workers = mergeHubWorkers(localWorkers, cachedHubState(workersDir));
   return jsonResponse(res, 200, {
     generatedAt: new Date().toISOString(),
     workers,
   });
+}
+
+async function handleTalkHistory(workersDir,res,worker,url){
+  try{
+    const page=buildTalkHistoryPage({worker,jobs:listJobs(workersDir,{worker,limit:100000}),
+      requests:listWebTalkRequests(workersDir,{worker,limit:100000}),showSteer:url.searchParams.get('showSteer')==='1',
+      limit:url.searchParams.get('limit'),cursor:url.searchParams.get('cursor'),trackedIds:(url.searchParams.get('tracked')||'').split(',').filter(Boolean).slice(0,100)});
+    const jobView=job=>({...summarizeJobForOverview(job),task:detailText(job.task,12000).text});
+    const requestView=r=>({id:r.id,status:r.status,worker:r.worker,message:detailText(r.message,12000).text,
+      attachments:summarizeTalkAttachments(r.attachments),attachmentMentions:summarizeTalkAttachmentMentions(r.attachmentMentions),
+      mode:r.mode,deliveryMode:r.deliveryMode||r.resolvedMode,jobId:r.jobId,createdAt:r.createdAt,
+      updatedAt:r.editedAt||r.acceptedAt||r.createdAt,error:r.error});
+    return jsonResponse(res,200,{...page,active:page.active.map(jobView),tracked:page.tracked.map(jobView),items:page.items.map(i=>i.type==='job'?{...i,job:jobView(i.job)}:{...i,request:requestView(i.request)})});
+  }catch(error){return badRequest(res,error.message);}
 }
 
 async function handleWorkerDetail(workersDir, res, name, url = null) {
@@ -1320,11 +1420,10 @@ async function handleWorkerDetail(workersDir, res, name, url = null) {
     String(b.createdAt).localeCompare(String(a.createdAt)),
   );
   const talkRequests = listWebTalkRequests(workersDir, { worker: name, limit: 50 }).reverse();
-  const inbox = listMessages(workersDir, { worker: name, limit: 50, includeSent: true });
-  const unreadIncomingMessages = listMessages(workersDir, { worker: name, unreadOnly: true, limit: 100000 })
-    .filter((m) => m.from !== name && (m.to === name || m.to === "*"));
+  const inbox = []; // Internal employee mail is not part of the human conversation.
+  const unreadIncomingMessages = [];
   const includeToken = url?.searchParams?.get("includeToken") === "1";
-  const tokenReport = includeToken ? buildFactoryTokenReport({ workersDir, date: localDateString(new Date()), worker: name }) : null;
+  const tokenReport = includeToken ? await readWebTokens(workersDir, { date: localDateString(new Date()), worker: name }) : null;
   const responsibilities = listWorkerResponsibilities(workersDir, { worker: name });
   const unreadJobSummary = buildWorkerJobUnreadSummary(workersDir, jobs);
   const unreadJobState = unreadJobSummary.byWorker.get(name) || {};
@@ -1381,10 +1480,7 @@ async function handleWorkerDetail(workersDir, res, name, url = null) {
     unreadMessages,
     unreadJobUpdates,
     unreadJobEvents,
-    finishedUnreadJobs: unreadJobState.finishedUnreadJobs || 0,
-    activeJobs: unreadJobState.activeJobs || 0,
-    queuedJobs: unreadJobState.queuedJobs || 0,
-    unreadCount: unreadMessages + unreadJobUpdates,
+    ...decorateWorkerAttention(readWorkerAttention(workersDir), { name, unreadCount: unreadJobUpdates }),
     lastUnreadAt: unreadJobState.lastUnreadAt || null,
     inbox: inbox.map((m) => ({
       id: m.id,
@@ -1444,10 +1540,16 @@ async function handleJobs(workersDir, res, url) {
 function jobDetailEventDisplayText(event) {
   if (!event) return "";
   if (event.type === "text" || event.type === "thinking") return event.text || "";
-  if (["tool", "tool_start", "tool_output", "tool_end", "done", "codex_thread", "claude_session", "kimi_session"].includes(event.type)) {
+  if (["tool", "tool_start", "tool_output", "tool_end", "done", "codex_thread", "claude_session", "kimi_session", "zcode_session"].includes(event.type)) {
     return formatJobEvent(event);
   }
   return event.text || event.message || formatJobEvent(event);
+}
+
+function agyPermissionNotice(job, events) {
+  if (!job.agyConversationId || String(job.fullOutput || job.summary || "").trim()) return null;
+  return (events || tailJobEvents(job, 8)).some(e => e.type === "done" && isAgyHeadlessPermissionDenial(e.stderr)) ||
+    job.error === AGY_HEADLESS_BLOCKED ? AGY_HEADLESS_BLOCKED : null;
 }
 
 async function handleJobDetail(workersDir, res, id, url = null) {
@@ -1455,13 +1557,20 @@ async function handleJobDetail(workersDir, res, id, url = null) {
   const jobFile = join(workersDir, "jobs", `${id}.json`);
   if (!existsSync(jobFile)) return notFound(res, `job ${id} not found`);
   const job = readJob(jobFile);
-  if (url?.searchParams.get("conversation") === "1") {
-    const blocks = readPublicConversation(job);
-    const offset = Math.max(0, Math.min(blocks.length, Number(url.searchParams.get("offset")) || 0));
-    const page = blocks.slice(offset, offset + 40);
-    return jsonResponse(res, 200, { id: job.id, status: job.status, blocks: page,
-      nextOffset: offset + page.length, total: blocks.length, hasMore: offset + page.length < blocks.length });
+  if (url?.searchParams.get('reasoning') === '1') {
+    try { return jsonResponse(res, 200, { id: job.id, reasoning: await readJobReasoning(job) }); }
+    catch (error) { return jsonResponse(res, 500, { error: '读取思考记录失败，请重试' }); }
   }
+  if (url?.searchParams.get("conversation") === "1") {
+    const offset = Math.max(0, Number(url.searchParams.get("offset")) || 0);
+    const page = readPublicConversation(job, { offset, limit: 40, page: true, tail: url.searchParams.get('tail') === '1' });
+    return jsonResponse(res, 200, { id: job.id, status: job.status, ...page,
+      replyNotice: page.total === 0 ? agyPermissionNotice(job) : null });
+  }
+  if (url?.searchParams.get('steerDelivery') === '1') return jsonResponse(res,200,{
+    status:job.status,actualDelivery:actualTalkDelivery(job),steerDelivery:job.steerDelivery||null,
+    events:tailJobEvents(job,24).filter(e=>e.type==='delivery').map(e=>({type:e.type,text:e.text})),
+  });
   const rawEvents = tailJobEvents(job, 500);
   const events = compactJobTimelineEvents(rawEvents).slice(-100);
   const markRead = url?.searchParams?.get("markRead") !== "0";
@@ -1490,11 +1599,15 @@ async function handleJobDetail(workersDir, res, id, url = null) {
     summary: job.summary || null,
     apiCost: estimateApiCost(job, readApiPrices(workersDir)),
     usageUpdatedAt: job.usageUpdatedAt || null,
+    tokenUsage: normalizeTokens(job),
+    usageAvailable: [job.inputTokens, job.cachedInputTokens, job.outputTokens].some(v => typeof v === 'number' && v > 0),
+    usageIncomplete: Boolean(job.usageIncomplete),
     fullReply: fullReply.text || null,
     fullReplyChars: fullReply.chars,
     fullReplyTruncated: fullReply.truncated,
     fullReplyLimit: fullReply.limit,
-    error: job.error || null,
+    reasoningAvailable: rawEvents.some(e => e.type === 'thinking' && e.text),
+    error: job.error || agyPermissionNotice(job, rawEvents),
     read: readMarker
       ? {
           marked: true,
@@ -1531,27 +1644,7 @@ async function handleTokens(workersDir, res, url) {
   const date = url.searchParams.get("date") || localDateString(new Date());
   const worker = url.searchParams.get("worker") || null;
   const format = (url.searchParams.get("format") || "json").toLowerCase();
-  const report = buildFactoryTokenReport({ workersDir, date, worker });
-  const apiPrices = readApiPrices(workersDir);
-  const costJobs = listJobs(workersDir, { worker: worker || undefined, limit: 100000 })
-    .filter((job) => localDateString(job.createdAt) === date);
-  const costByWorkerMap = new Map();
-  for (const job of costJobs) {
-    const name = job.worker || "未记录员工";
-    const list = costByWorkerMap.get(name) || [];
-    list.push(job);
-    costByWorkerMap.set(name, list);
-  }
-  const costByWorker = [...costByWorkerMap.entries()]
-    .map(([name, jobs]) => ({ worker: name, ...summarizeApiCosts(jobs, apiPrices) }))
-    .sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1) || String(a.worker).localeCompare(String(b.worker)));
-  const costByWorkerLookup = new Map(costByWorker.map((row) => [row.worker, row]));
-  report.apiCost = summarizeApiCosts(costJobs, apiPrices);
-  report.costByWorker = costByWorker;
-  report.workers = report.workers.map((row) => ({
-    ...row,
-    apiCost: costByWorkerLookup.get(row.worker) || { status: "usage_unknown", usd: null, currency: "USD", pricedJobs: 0, unpricedJobs: 0, avgUsd: null },
-  }));
+  const report = await readWebTokens(workersDir, { date, worker });
   if (format === "markdown" || format === "md") {
     const md = formatFactoryTokenReport(report);
     res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" });
@@ -1563,7 +1656,7 @@ async function handleTokens(workersDir, res, url) {
 
 async function handleTokensTrend(workersDir, res, url) {
   const days = Math.min(60, Math.max(1, Number(url.searchParams.get("days")) || 7));
-  return jsonResponse(res, 200, buildFactoryTokenTrend({ workersDir, days }));
+  return jsonResponse(res, 200, await readWebTokens(workersDir, { action: 'trend', days }));
 }
 
 async function handleCompactions(workersDir, res, url) {
@@ -1655,20 +1748,24 @@ async function handleNotifications(workersDir, res, url) {
   const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
   const settings = readNotificationSettings(workersDir);
   const jobs = listJobs(workersDir, { limit: 100000 });
+  const attention = readWorkerAttention(workersDir);
   return jsonResponse(res, 200, {
     generatedAt: new Date().toISOString(),
     settings,
-    notifications: buildJobNotifications(jobs, settings, { since, limit }),
+    notifications: buildJobNotifications(jobs.filter(job => workerAttention(attention, job.worker).effectiveAttention === 'follow'), settings, { since, limit }),
   });
 }
 
-async function handlePermissions(workersDir, res) {
+async function handlePermissions(workersDir, req, res) {
   const state = readPermissions(workersDir);
   const events = safeReadJsonl(permissionEventsFile(workersDir));
   return jsonResponse(res, 200, {
     generatedAt: new Date().toISOString(),
     version: state.version,
-    grants: state.grants,
+    grants: state.grants.map(g => ({ ...g, webEditable: isWebEditableGrant(g) })),
+    writable: isLocalPermissionControl(req),
+    allowedActions: WEB_PERMISSION_ACTIONS,
+    employees: [...getWorkerRegistry(workersDir).entries()].filter(([id, w]) => w.status !== 'fired' && !isOutsourceWorkerName(id)).map(([id,w]) => ({id, name:w.displayName || id})),
     events: events.slice(-20).reverse(),
     matrix: buildPermissionMatrix(state.grants),
   });
@@ -1751,8 +1848,8 @@ async function handleWorkerRead(workersDir, res, pathname, body) {
   const worker = decodeURIComponent(match[1]);
   if (!worker) return badRequest(res, "worker required");
   const readBy = String(body?.from || "web").trim() || "web";
-  const messages = markWorkerMessagesRead(workersDir, { worker });
-  const jobs = listJobs(workersDir, { worker, limit: 100000 });
+  const messages = { count: 0, reads: [] }; // Viewing UI must not consume an employee inbox.
+  const jobs = listHealthyJobs(workersDir, { worker, limit: 100000 });
   const jobReads = markWorkerJobsRead(workersDir, jobs, { readBy });
   return jsonResponse(res, 200, {
     ok: true,
@@ -1845,10 +1942,17 @@ async function handleTalkAttachmentContent(workersDir, res, pathname) {
 }
 
 async function handleTalkMessage(workersDir, res, pathname, body) {
-  const m = pathname.match(/^\/api\/talk\/(.+)$/);
+  const m = pathname.match(/^\/api\/talk\/([^/]+)$/);
   if (!m) return notFound(res, "路径格式错误");
-  const worker = decodeURIComponent(m[1]);
-  if (!worker) return badRequest(res, "worker name required");
+  let worker;
+  try {
+    worker = decodeURIComponent(m[1]);
+  } catch {
+    return badRequest(res, "worker name required");
+  }
+  if (!worker || worker.includes("/") || worker.includes("\\") || worker === "." || worker === "..") {
+    return badRequest(res, "worker name required");
+  }
   // 验证员工存在：
   // - Pi 后端员工通常有 `.pi/workers/sessions/<name>.jsonl`
   // - Codex 后端员工的真实 session 在 `~/.codex/sessions`，本目录可能没有同名 session 文件；
@@ -1874,7 +1978,6 @@ async function handleTalkMessage(workersDir, res, pathname, body) {
     return badRequest(res, err?.message || String(err));
   }
   if (!message && attachments.length === 0) return badRequest(res, "message 或图片至少需要一个");
-  if (message.length > 16000) return badRequest(res, "message 过长 (>16000)");
   let mode = "auto";
   try {
     mode = normalizeWebTalkMode(body?.mode || body?.deliveryMode || "auto");
@@ -2300,7 +2403,7 @@ async function handleTalkRequestMutation(workersDir, res, pathname, method, body
 }
 
 async function handleJobMutation(workersDir, res, pathname, method, body) {
-  const match = pathname.match(/^\/api\/jobs\/([^/]+)(?:\/(read|cancel))?$/);
+  const match = pathname.match(/^\/api\/jobs\/([^/]+)(?:\/(read|cancel|steer))?$/);
   if (!match) return notFound(res, "路径格式错误");
   const id = decodeURIComponent(match[1]);
   const action = match[2] || (method === "PATCH" ? "edit" : "");
@@ -2311,6 +2414,16 @@ async function handleJobMutation(workersDir, res, pathname, method, body) {
   if (action === "read") {
     const read = markWebJobRead(workersDir, job, { readBy: String(body?.from || "web").trim() || "web" });
     return jsonResponse(res, 200, { ok: true, read });
+  }
+
+  if (action === "steer") {
+    if (job.status !== 'queued') return jsonResponse(res, 409, { error: '消息已不在排队中，未转换，也没有重复发送。' });
+    const runtime = readJsonIfExists(join(workersDir, 'queue-steer-runtime.json'));
+    let supported = false;
+    try { if (runtime?.supported && Number.isInteger(runtime.pid) && runtime.pid > 0) { process.kill(runtime.pid, 0); supported = true; } } catch {}
+    if (!supported) return jsonResponse(res, 503, { error: '调度器尚未加载排队转 steer 功能，需要在安全时 reload Pi；原消息仍在队列里。' });
+    const control = createWebTalkJobControlRequest(workersDir, { action: 'steer', jobId: job.id, worker: job.worker, from: String(body?.from || 'web') });
+    return jsonResponse(res, 202, { ok: true, control });
   }
 
   if (action === "cancel") {
@@ -2631,7 +2744,7 @@ async function handleQuality(workersDir, res, url) {
   });
 }
 
-async function handleProjectDetail(workersDir, res, id) {
+async function handleProjectDetail(workersDir, res, id, req) {
   const project = resolveStoredProject(workersDir, id);
   if (!project) {
     return jsonResponse(res, 404, { ok: false, detail: `项目不存在: ${id}` });
@@ -2671,6 +2784,8 @@ async function handleProjectDetail(workersDir, res, id) {
   return jsonResponse(res, 200, {
     generatedAt: new Date().toISOString(),
     project,
+    ownerOverview: describeProjectOverview(workersDir, project),
+    overviewWritable: isLocalPermissionControl(req),
     relatedJobs: {
       total: relatedJobs.length,
       byStatus,
@@ -2835,7 +2950,7 @@ async function handleOutsourceRuns(workersDir, res, url) {
   const status = url.searchParams.get("status") || null;
   const requestedBy = url.searchParams.get("requestedBy") || null;
   const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 100));
-  const runs = listOutsourceRuns(workersDir, { runId, groupId, profile, status, requestedBy, limit }) || [];
+  const runs = await listOutsourceWebRuns(workersDir, { runId, groupId, profile, status, requestedBy, limit }) || [];
   return jsonResponse(res, 200, {
     generatedAt: new Date().toISOString(),
     total: runs.length,
@@ -2844,9 +2959,12 @@ async function handleOutsourceRuns(workersDir, res, url) {
   });
 }
 
-async function handleOutsourceRun(workersDir, res, runId) {
+async function handleOutsourceRun(workersDir, res, runId, url) {
   if (!runId) return badRequest(res, "runId required");
-  const r = getOutsourceRun(workersDir, runId);
+  const r = await getOutsourceWebRun(workersDir, runId, {
+    before: url?.searchParams.get("before") ?? undefined,
+    eventLimit: url?.searchParams.get("eventLimit") ?? 200,
+  });
   if (!r) return jsonResponse(res, 404, { ok: false, detail: `run ${runId} not found` });
   const serialized = serializeOutsourceRun(r, { includeFullOutput: true });
   return jsonResponse(res, 200, {
@@ -2856,6 +2974,10 @@ async function handleOutsourceRun(workersDir, res, runId) {
     result: r.result || null,
     usage: r.usage || null,
     events: Array.isArray(r.events) ? r.events : [],
+    totalEvents: r.totalEvents,
+    eventsBefore: r.eventsBefore,
+    eventsHasMore: r.eventsHasMore,
+    previewTruncated: r.previewTruncated,
   });
 }
 
@@ -3156,7 +3278,11 @@ function main() {
     },
     onError: (error) => process.stderr.write(`[task-scheduler] ${error?.message || String(error)}\n`),
   });
+  let hubSyncInFlight = false, lastHubSignature = null;
   const syncHub = async () => {
+    if (hubSyncInFlight) return;
+    hubSyncInFlight = true;
+    try {
     const registry = getWorkerRegistry(args.workersDir);
     const workers = [...registry.entries()].map(([name, worker]) => ({
       name,
@@ -3168,10 +3294,17 @@ function main() {
     }));
     const registered = await syncLocalFactory(args.workersDir, workers);
     const state = await fetchHubState(args.workersDir, 1500);
-    if (state) eventBroker.publish(["hub", "workers", "overview"], { source: "hub" });
+    const signature = JSON.stringify(state?.state?.devices || [], (key, value) =>
+      ['lastSeenAt','heartbeatAt','generatedAt','observedAt','timestamp','updatedAt'].includes(key) ? undefined : value);
+    if (state && signature !== lastHubSignature) {
+      lastHubSignature = signature;
+      eventBroker.publish(["hub", "workers", "overview"], { source: "hub" });
+    }
     return registered;
+    } catch (error) { process.stderr.write(`[hub-sync] ${error.message}\n`); }
+    finally { hubSyncInFlight = false; }
   };
-  let hubHeartbeat = null;
+  let hubHeartbeat = null, tokenRefresh = null;
   const server = createServer((req, res) => {
     handler(req, res).catch((err) => {
       // eslint-disable-next-line no-console
@@ -3184,8 +3317,14 @@ function main() {
     });
   });
   server.listen(args.port, args.host, () => {
+    void listOutsourceWebRuns(args.workersDir, { limit: 1 }).catch(error =>
+      process.stderr.write(`[outsource-reader] ${error.message}\n`));
     if (args.background) {
       taskScheduler.start();
+      const refreshTokens = () => readWebTokens(args.workersDir).catch(error => process.stderr.write(`[token-reader] ${error.message}\n`));
+      void refreshTokens();
+      tokenRefresh = setInterval(() => void refreshTokens(), 30000);
+      tokenRefresh.unref?.();
       void syncHub();
       hubHeartbeat = setInterval(() => void syncHub(), 5_000);
       hubHeartbeat.unref?.();
@@ -3207,6 +3346,7 @@ function main() {
     process.stdout.write("\n[web-server] shutting down…\n");
     taskScheduler.stop();
     if (hubHeartbeat) clearInterval(hubHeartbeat);
+    if (tokenRefresh) clearInterval(tokenRefresh);
     eventBroker.close();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 1500).unref();

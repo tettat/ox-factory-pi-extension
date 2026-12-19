@@ -2,7 +2,11 @@
 export const WEB_ASSETS = [
   "index.html",
   "app.js",
+  "realtime.js",
   "ui.js",
+  "attention.js",
+  "image-limits.js",
+  "image-transfer.js",
   "cache.js",
   "prefetch.js",
   "browser.js",

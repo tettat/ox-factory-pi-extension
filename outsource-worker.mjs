@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { constants as osConstants, setPriority } from "node:os";
 import { runExistingOutsourceRunJob } from "./outsource-dispatcher.mjs";
 
 function arg(name) {
@@ -15,6 +16,9 @@ if (!workersDir || !runId) {
   console.error("Usage: node outsource-worker.mjs --workers-dir DIR --run-id RUN_ID [--job-id JOB_ID]");
   process.exit(2);
 }
+
+// Keep detached compute behind the factory control plane.
+if (process.platform === "win32") { try { setPriority(0, osConstants.priority.PRIORITY_BELOW_NORMAL); } catch { /* scheduling hint, not startup requirement */ } }
 
 try {
   const result = await runExistingOutsourceRunJob({ workersDir, runId, jobId });
