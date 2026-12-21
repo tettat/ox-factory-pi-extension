@@ -66,6 +66,37 @@ class LocalStore(context: Context, name:String="factory-v1.db") : SQLiteOpenHelp
     }
     @Synchronized fun get(key: String,default: String = "") = readableDatabase.rawQuery("SELECT value FROM kv WHERE key=?", arrayOf(key)).use { if(it.moveToFirst()) it.getString(0) else default }
     @Synchronized fun entries(scope: String): List<MessageEntry> = readableDatabase.rawQuery("SELECT value FROM messages WHERE scope=? ORDER BY time,id",arrayOf(scope)).use { c -> buildList { while(c.moveToNext()) add(MessageEntry.from(JSONObject(c.getString(0)))) } }
+    // Read only one local keyset page. No OFFSET scan of all earlier JSON
+    // and no schema migration. Mail stays separate from chat page boundaries.
+    @Synchronized fun chatPage(scope:String,before:LocalBoundary?=null):LocalChatPage {
+        val args=if(before==null)arrayOf(scope) else arrayOf(scope,before.time.toString(),before.time.toString(),before.id)
+        val bound=if(before==null)"" else " AND time<=? AND (time<? OR id<?)"
+        val sql="SELECT value FROM messages WHERE scope=? AND id NOT GLOB 'message:*'"+bound+
+            " ORDER BY time DESC,id DESC LIMIT ${CHAT_PAGE_SIZE+1}"
+        val page=readableDatabase.rawQuery(sql,args).use {c->buildList {
+            while(c.moveToNext())add(MessageEntry.from(JSONObject(c.getString(0))))
+        }}
+        val rows=page.take(CHAT_PAGE_SIZE)
+        val next=if(page.size>CHAT_PAGE_SIZE)rows.last().let {LocalBoundary(it.time,it.id)} else null
+        return LocalChatPage(withParents(scope,rows),next)
+    }
+    @Synchronized fun mailbox(scope:String)=readableDatabase.rawQuery(
+        "SELECT value FROM messages WHERE scope=? AND id GLOB 'message:*'", arrayOf(scope)
+    ).use {c->buildList {while(c.moveToNext())add(MessageEntry.from(JSONObject(c.getString(0))))}}
+
+    private fun readIds(scope:String, ids:Set<String>):List<MessageEntry> = ids.chunked(200).flatMap {chunk->
+        val sql="SELECT value FROM messages WHERE scope=? AND id IN ("+chunk.joinToString(","){"?"}+")"
+        readableDatabase.rawQuery(sql,(listOf(scope)+chunk).toTypedArray()).use { c->buildList {
+            while(c.moveToNext())add(MessageEntry.from(JSONObject(c.getString(0))))
+        }}
+    }
+    // A progress block can straddle pages. Always include its terminal barrier.
+    private fun withParents(scope:String,rows:List<MessageEntry>):List<MessageEntry> {
+        val ids=rows.filter {it.kind=="progress" && it.jobId.isNotEmpty()}.map {"job:"+it.jobId}.toSet()-rows.map {it.id}.toSet()
+        return if(ids.isEmpty())rows else rows+readIds(scope,ids)
+    }
+    @Synchronized fun canonical(scope:String,rows:List<MessageEntry>)=
+        withParents(scope,readIds(scope,rows.map {it.id}.toSet()))
     @Synchronized fun merge(scope: String,entries: List<MessageEntry>) {
         val db = writableDatabase; db.beginTransaction()
         try {
@@ -81,7 +112,7 @@ class LocalStore(context: Context, name:String="factory-v1.db") : SQLiteOpenHelp
         val db=writableDatabase;db.beginTransaction()
         try {
             if(cacheGeneration(account)!=expectedGeneration)return false
-            registerScope(db,account,scope);merge(scope,entries);db.setTransactionSuccessful();return true
+            registerScope(db,account,scope);if(entries.isNotEmpty())merge(scope,entries);db.setTransactionSuccessful();return true
         } finally {db.endTransaction()}
     }
     @Synchronized fun delivery(d: Delivery) { writableDatabase.insertWithOnConflict("delivery",null,ContentValues().apply {

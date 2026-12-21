@@ -65,7 +65,7 @@ export function createFactoryReader({ workersDir, factoryUrl = 'http://127.0.0.1
         if(endpoint.origin && path==='/api/health')return {source,value:endpoint.health};
         try {
           const r=await factoryFetch(new URL(requested.pathname+requested.search,endpoint.origin || base),
-            {redirect:'error',signal:AbortSignal.timeout(roster?remaining():timeoutMs)});
+            {redirect:'error',...(roster && endpoint.origin ? {headers:{'x-ox-roster':'live-only'}} : {}),signal:AbortSignal.timeout(roster?remaining():timeoutMs)});
           if(!r.ok)throw failure(Number.isInteger(r.status)?'HTTP_'+r.status:'HTTP_ERROR',endpoint.proof,source,[502,503,504].includes(r.status));
           return {source,value:await r.json()};
         } catch(e) {

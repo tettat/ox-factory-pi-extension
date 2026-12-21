@@ -66,7 +66,29 @@ function requestFolderGrant(actor='operator'){
   if(!folderPicking)folderPicking=run().finally(()=>{folderPicking=null;});
   return folderPicking;
 }
+function closePrompt(requestId){
+  if(!pendingUiApprovals.delete(requestId))return;
+  if(trustedWindow())win.webContents.send('desktop:approval',{type:'closed',requestId});
+}
+// Reconcile pending IDs only while a dialog is visible. This also works with
+// an older, still-running background service without restarting any sessions.
+let checkingApproval=false;
+async function reconcileApprovals(){
+  if(checkingApproval||!pendingUiApprovals.size||!trustedWindow())return;
+  checkingApproval=true;
+  try{
+    const before=[...pendingUiApprovals.keys()];
+    const list=(await business('approvals.list',{}))?.approvals;
+    if(!Array.isArray(list))return;
+    const live=new Set(list.map(item=>item.requestId));
+    for(const id of before)if(!live.has(id))closePrompt(id);
+  }catch{}finally{
+    checkingApproval=false;
+    if(pendingUiApprovals.size){const t=setTimeout(reconcileApprovals,1250);t.unref?.();}
+  }
+}
 function push(data) {
+  if(data.type==='approval.closed'){closePrompt(data.requestId);return;}
   if(!win||win.isDestroyed()||win.webContents.getURL().split('#')[0]!==ENTRY)return;
   if(data.type==='approval'){
     const i=data.input||{};
@@ -79,6 +101,7 @@ function push(data) {
     const capLine=Array.isArray(i.capabilities)&&i.capabilities.length?'\n能力：'+i.capabilities.join('、'):'';
     const detail=data.name==='agy.commandOnce'?String(i.detail||''):data.name==='links.open'?String(i.detail||'').slice(0,8192)+(/^https:\/\//i.test(String(i.detail||''))?'':'\n文件仅限该文件；文件夹仅允许只读浏览。'):String(i.detail||'').slice(0,1200)+(capLine&&!Array.isArray(i.capabilities)?capLine:'');
     pendingUiApprovals.set(data.requestId,{ruleKey:rule.key,ruleLabel:rule.label,at:Date.now(),once:i.once===true});
+    void reconcileApprovals();
     if(pendingUiApprovals.size>64){const first=pendingUiApprovals.keys().next().value;if(first)pendingUiApprovals.delete(first);}
     win.webContents.send('desktop:approval',{
       type:'request',
@@ -146,12 +169,13 @@ function installIpc() {
       keys(i,['requestId','ok','remember']);
       if(!require('./core/errors.cjs').uuid(i.requestId)||typeof i.ok!=='boolean')fail('invalid');
       const meta=pendingUiApprovals.get(i.requestId)||null;
-      pendingUiApprovals.delete(i.requestId);
-      if(i.ok&&i.remember===true&&meta&&!meta.once){
+      if(!meta)return {ok:false,rules:approvalPrefs.list()};
+      const won=await business('native.approval',{requestId:i.requestId,ok:i.ok});
+      closePrompt(i.requestId);
+      if(won===true&&i.ok&&i.remember===true&&!meta.once){
         approvalPrefs.setAutoApprove(meta.ruleKey,true,meta.ruleLabel);
       }
-      await business('native.approval',{requestId:i.requestId,ok:i.ok});
-      return {ok:i.ok,rules:approvalPrefs.list()};
+      return {ok:won===true&&i.ok,rules:approvalPrefs.list()};
     },
     'approvals.rules':()=>({rules:approvalPrefs.list()}),
     'accounts.login':i=>{if(diagnostic)fail('denied');return profileLogin.login(i);},

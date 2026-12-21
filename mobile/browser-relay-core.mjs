@@ -12,7 +12,7 @@ export async function authorizeChannel(hub, ticket, connectionId, fetchImpl = fe
 // No screenshots, input text, cookies, or URLs are persisted by a relay.
 // A device has one live phone channel; a second phone cannot silently take over.
 export class BrowserRoom {
-  constructor({ peers, save, hub, authorize = authorizeChannel, now = Date.now }) { Object.assign(this, { peers, save, hub, authorize, now }); }
+  constructor({ peers, save, hub, deferReady=false, authorize = authorizeChannel, now = Date.now }) { Object.assign(this, { peers, save, hub, authorize, now, deferReady }); }
   send(p, value) { if (p.ws.readyState === 1 && p.meta.leaseUntil > this.now()) p.ws.send(JSON.stringify(value)); }
   close(p, code = 4401, reason = '授权已结束，请重新连接') { try { p.ws.close(code, reason); } catch {} }
   active(kind) { return this.peers().find(p => p.meta.kind === kind && p.ws.readyState === 1 && p.meta.leaseUntil > this.now()); }
@@ -21,9 +21,14 @@ export class BrowserRoom {
       if (old.meta.leaseUntil > this.now()) { this.close(p, 4409, '这台电脑已有浏览器连接'); return false; }
       this.close(old);
     }
-    this.send(p, { type: 'ready', kind: p.meta.kind, role: p.meta.role, agentOnline: Boolean(this.active('agent')), expiresAt: p.meta.expiresAt });
+    const ready = peer => this.send(peer, { type: 'ready', kind:peer.meta.kind, role:peer.meta.role, agentOnline:Boolean(this.active('agent')), expiresAt:peer.meta.expiresAt });
+    if (this.deferReady && p.meta.kind==='phone' && !this.active('agent')) {
+      p.meta.awaitingAgent=true; this.save(p); return true;
+    }
+    ready(p);
     const phone = this.active('phone'), agent = this.active('agent');
     if (phone && agent) {
+      if(phone.meta.awaitingAgent){ delete phone.meta.awaitingAgent; this.save(phone); ready(phone); }
       this.send(agent, { type: 'peer', peer: phone.meta.connectionId, principalId: phone.meta.principalId, role: phone.meta.role });
       this.send(phone, { type: 'agent', online: true });
     }

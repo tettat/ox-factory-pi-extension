@@ -8,7 +8,8 @@ test('worker unread refresh uses a collection and handles an empty employee list
   const start=source.indexOf('async function refreshWorkerUnreadBadges()');
   const end=source.indexOf('// 路由调用计数器',start);
   assert.ok(start>0 && end>start);
-  const list={querySelector:()=>null,querySelectorAll:()=>[]};
+  const summary={textContent:'old'};
+  const list={querySelector:q=>q==='.workers__collapsed > summary'?summary:null,querySelectorAll:()=>[]};
   const context=vm.createContext({
     STATE:{currentPage:'workers'},
     api:async()=>({ok:true,data:{workers:[]}}),
@@ -16,7 +17,10 @@ test('worker unread refresh uses a collection and handles an empty employee list
     $$:(selector,root)=>Array.from(root.querySelectorAll(selector)),
     canReorderSnapshot:()=>false,
   });
-  vm.runInContext(source.slice(start,end),context);
+  const helper=source.match(/function setTextIfChanged\(node, value\) \{[\s\S]*?\n  \}/);
+  assert.ok(helper);
+  vm.runInContext(helper[0]+'\n'+source.slice(start,end),context);
   await vm.runInContext('refreshWorkerUnreadBadges()',context);
   assert.equal(context.STATE.unreadRefreshInFlight,false);
+  assert.equal(summary.textContent,'已折叠员工（0）');
 });

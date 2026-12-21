@@ -17,7 +17,7 @@ export async function authorizeDesktop(hub, ticket, connectionId, fetchImpl = fe
 }
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 export class DesktopRoom {
-  constructor({peers,save,hub,authorize=authorizeDesktop,now=Date.now}){Object.assign(this,{peers,save,hub,authorize,now});}
+  constructor({peers,save,hub,deferReady=false,authorize=authorizeDesktop,now=Date.now}){Object.assign(this,{peers,save,hub,authorize,now,deferReady});}
   // A valid authorization lease does not prove the TCP connection is alive.
   // rate.at also upgrades already-connected sockets from the previous release.
   alive(p){return p.ws.readyState===1 && p.meta.leaseUntil>this.now() && Math.max(p.meta.lastSeenAt??0,p.meta.rate?.at??0)+DESKTOP_IDLE_MS>this.now();}
@@ -31,9 +31,13 @@ export class DesktopRoom {
       if(this.alive(old)) {this.close(p,4409,'桌面已在另一页面连接，请先断开');return false;}
       this.close(old,4408,'桌面连接已超时');
     }
-    this.send(p,{type:'ready',kind:p.meta.kind,mode:p.meta.mode,agentOnline:!!this.active('agent')});
+    const ready=peer=>this.send(peer,{type:'ready',kind:peer.meta.kind,mode:peer.meta.mode,agentOnline:!!this.active('agent')});
+    if(this.deferReady && p.meta.kind==='phone' && !this.active('agent')){p.meta.awaitingAgent=true;this.save(p);return true;}
+    ready(p);
     const phone=this.active('phone'),agent=this.active('agent');
-    if(phone && agent){this.send(agent,{type:'peer',peer:phone.meta.connectionId,principalId:phone.meta.principalId,role:phone.meta.role,mode:phone.meta.mode});this.send(phone,{type:'agent',online:true});}
+    if(phone && agent){
+      if(phone.meta.awaitingAgent){delete phone.meta.awaitingAgent;this.save(phone);ready(phone);}
+      this.send(agent,{type:'peer',peer:phone.meta.connectionId,principalId:phone.meta.principalId,role:phone.meta.role,mode:phone.meta.mode});this.send(phone,{type:'agent',online:true});}
     return true;
   }
   receive(p,raw){

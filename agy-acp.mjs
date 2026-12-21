@@ -6,19 +6,22 @@ import { validAgyConversation } from './agy-resume.mjs';
 const active = new Map();
 const OK = new Set(['end_turn', 'stop']);
 const textPrompt = text => [{type:'text',text:String(text)}];
-export const canSteerAgyAcp = workerId => Boolean(active.get(workerId)?.ready);
+function matches(turn,executionId) {
+  return Boolean(turn?.ready && turn.executionId===executionId);
+}
+export const canSteerAgyAcp = (workerId,executionId) => matches(active.get(workerId),executionId);
 
-export function steerAgyAcp(workerId, text, onSent, imagePrompt) {
+export function steerAgyAcp(workerId, text, onSent, imagePrompt, executionId) {
   const turn = active.get(workerId);
-  if (!turn?.ready) throw Error('AGY 当前轮已结束或尚未就绪，插话未发送');
+  if (!matches(turn,executionId)) throw Error('AGY 当前轮已结束或尚未就绪，插话未发送');
   return turn.steer(text,onSent,imagePrompt);
 }
 
-export async function runAgyAcp({workerId,model,thinking,cwd,conversationId,prompt,imagePrompt,signal,spawnImpl=spawn,onBinding}, emit=()=>{}) {
+export async function runAgyAcp({workerId,executionId,model,thinking,cwd,conversationId,prompt,imagePrompt,signal,spawnImpl=spawn,onBinding}, emit=()=>{}) {
   const args=['acp','--dangerously-skip-permissions'];
   const pending=new Map(), followups=new Set();
   let proc,lines,seq=0,sessionId,submitted=false,closed=false,output='',stderr='',errorMessage='',turn,alreadyActive=false;
-  let usedImages=Boolean(imagePrompt);
+  let usedImages=Boolean(imagePrompt), negotiating=false;
   // ACP reports an inclusive total, unlike AGY print mode. Reconstruct from
   // components rather than passing that total to the print-mode normalizer.
   const usage={input_tokens:0,output_tokens:0,cache_read_tokens:0,thinking_tokens:0};
@@ -104,6 +107,7 @@ export async function runAgyAcp({workerId,model,thinking,cwd,conversationId,prom
     let initial=imagePrompt?await imagePrompt():textPrompt(prompt);
     if(closed||signal?.aborted)throw Error('AGY 已停止，本轮未发送');
     const params={cwd,mcpServers:[],...(conversationId?{sessionId:conversationId}:{})};
+    negotiating=true;
     const state=await request(conversationId?'session/resume':'session/new',params,25000);
     sessionId=state?.sessionId??conversationId;
     if(!validAgyConversation(sessionId)||(conversationId&&sessionId!==conversationId))throw Error('AGY ACP 未确认原会话');
@@ -124,7 +128,7 @@ export async function runAgyAcp({workerId,model,thinking,cwd,conversationId,prom
     // Serialize only preparation/submission, never the completion of a steer.
     // Pin the original turn before async image decoding; do not hop sessions.
     let sendTail;
-    turn={ready:true,steer(text,onSent,makeImages){
+    turn={ready:true,executionId,steer(text,onSent,makeImages){
       if(makeImages&&!vision)throw Error('当前 AGY 会话不支持图片插话，未发送');
       if(makeImages)usedImages=true;
       // Preserve immediate submission for ordinary text-only steers. Only a
@@ -174,5 +178,5 @@ export async function runAgyAcp({workerId,model,thinking,cwd,conversationId,prom
   const stopReason=signal?.aborted?'aborted':errorMessage?'error':'stop';
   const totals={...normalizeAgyUsage(usage),cacheWriteTokens};
   return {exitCode:stopReason==='stop'?0:1,stopReason,model,output,stderr:usedImages?'':stderr,errorMessage,turns:submitted?1:0,
-    agyConversationId:submitted?sessionId:undefined,safeToFallback:!imagePrompt&&!submitted&&!alreadyActive&&!signal?.aborted,...totals};
+    agyConversationId:submitted?sessionId:undefined,safeToFallback:!(executionId&&negotiating)&&!imagePrompt&&!submitted&&!alreadyActive&&!signal?.aborted,...totals};
 }

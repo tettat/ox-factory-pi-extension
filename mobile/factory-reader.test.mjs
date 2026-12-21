@@ -13,7 +13,8 @@ function fixture(t) {
   const save = patch => writeFileSync(file, JSON.stringify({ ...marker, ...patch }));
   const calls = [], state = { proof: marker.ownerInstanceId, denied: false };
   const reader = createFactoryReader({ workersDir: dir, factoryFetch: async (url, options) => {
-    assert.equal(options.redirect, 'error'); assert.equal(options.headers, undefined);
+    assert.equal(options.redirect, 'error'); assert.deepEqual(options.headers,
+      url.port===String(marker.port) && url.pathname==='/api/workers' ? {'x-ox-roster':'live-only'} : undefined);
     calls.push(url.port + url.pathname);
     const kernel = url.port === String(marker.port);
     return { ok: !(kernel && state.denied && url.pathname !== '/api/health'), json: async () =>

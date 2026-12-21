@@ -66,8 +66,8 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
   state.deviceTrusts ||= {};
   const events = new EventEmitter(); events.setMaxListeners(0);
   const notify = event => queueMicrotask(() => events.emit('change', event));
-  const persist = () => { const result = stateStore ? stateStore.write(state) : writeJson(stateFile, state); queueMicrotask(() => events.emit('revalidate')); return result; };
-  const snapshotKeys = new Map();
+  const persist = reason => { const result = stateStore ? stateStore.write(state, reason) : writeJson(stateFile, state); queueMicrotask(() => events.emit('revalidate')); return result; };
+  const snapshotKeys = new Map(); // In-memory LAN cache; CF rebuilds the Hub per transaction.
   const relay = relayOrigin(browserRelay, allowInsecureLoopback, allowInsecureLanOrigin);
   const browserTickets = createBrowserTickets({ state, persist, now, relay });
   const desktopTickets = createDesktopTickets({ state, persist, now, relay });
@@ -78,13 +78,14 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
   const send = (res, status, data, extra = {}) => { const buf = Buffer.from(JSON.stringify(data)); res.writeHead(status, { ...headers, 'content-type': 'application/json; charset=utf-8', 'content-length': buf.length, ...extra }); res.end(buf); };
   function session(req) {
     const raw = String(req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith(cookieName + '='))?.slice(cookieName.length + 1) || '';
-    const s = state.sessions[hash(raw)];
+    const s = state.sessions[req.oxActor?.kind === "phone" ? req.oxActor.key : hash(raw)];
     if (!s || s.revokedAt || s.expiresAt <= now()) throw new Fault('LOGIN_REQUIRED', 401);
     return s;
   }
   function device(req) {
     const raw = /^Bearer ([A-Za-z0-9_-]{32,120})$/.exec(String(req.headers.authorization || ''))?.[1];
-    const d = raw && Object.values(state.devices).find(x => x.credentialHash === hash(raw) && !x.revokedAt);
+    const key = req.oxActor?.kind === 'connector' ? req.oxActor.key : raw && hash(raw);
+    const d = key && Object.values(state.devices).find(x => x.credentialHash === key && !x.revokedAt);
     if (!d) throw new Fault('DEVICE_AUTH_FAILED', 401);
     return d;
   }
@@ -228,9 +229,10 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
           const previous = d.snapshot;
           d.snapshot = b.snapshot; push.enqueue(d, previous); dirty = true;
           const key = hash(JSON.stringify({ ...b.snapshot, observedAt: undefined }));
-          if (snapshotKeys.get(d.id) !== key) { snapshotKeys.set(d.id, key); notify({ topic: 'state', deviceId: d.id }); }
+          if ((snapshotKeys.get(d.id) ?? d.snapshotKey) !== key) { snapshotKeys.set(d.id, key); d.snapshotKey = key; notify({ topic: 'state', deviceId: d.id }); }
         }
-        if (b.reachable === false && d.snapshot) { d.snapshot.reachable = false; dirty = true; }
+        if (b.reachable === false && d.snapshot) { if (d.snapshot.reachable) notify({ topic: 'state', deviceId: d.id });
+          d.snapshot.reachable = false; delete d.snapshotKey; snapshotKeys.delete(d.id); dirty = true; }
         d.lastSeenAt = now();
         // A stateless invocation must commit its heartbeat, not keep it in RAM.
         if (stateStore) dirty = true;
@@ -246,7 +248,7 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
             c.state = r.ok ? 'done' : 'failed'; c.finishedAt = at();
             c.result = r.ok ? { ok: true, data: r.data } : { ok: false, error: /^[A-Z0-9_]{1,100}$/.test(r.error) ? r.error : 'FACTORY_OPERATION_FAILED' };
             if (r.ok && c.action === 'worker.attention.update' && confirmAttention(d.snapshot, c.body, r.data)) {
-              snapshotKeys.delete(d.id);
+              snapshotKeys.delete(d.id); delete d.snapshotKey;
               notify({ topic: 'state', deviceId: d.id });
             }
             if (c.action === 'image.upload' || c.action === 'image.upload.part') c.body.data = '';
@@ -264,9 +266,14 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
             commands.push({ ...(c.sourceDeviceId ? { sourceDeviceId: c.sourceDeviceId } : {}), ...(c.sourceDevice ? { sourceDevice: c.sourceDevice } : {}), id: c.id, principalId: c.principalId, role: c.role, action: c.action, body: c.body, digest: c.digest, expiresAt: c.expiresAt, deliveryToken: c.deliveryToken });
           }
         }
-        if (dirty) persist();
+        if (dirty) persist(b.results.length ? 'receipt' : b.snapshot ? 'snapshot' : commands.length ? 'lease' : b.reachable===false ? 'offline' : 'heartbeat');
         void push.drain().catch(() => {});
-        return send(res, 200, { version: VERSION, acknowledgements, commands, directory: buildDeviceDirectory(state, d, now()), nextPollMs: commands.length ? 1000 : nextPollMs });
+        // A committed phone ticket is also a short-lived wake hint. Return durations only,
+        // never tickets or identities. HTTP fallback also works if the event was lost.
+        const demand = tickets => Math.min(60000, Math.max(0, ...Object.values(tickets || {})
+          .filter(t => t.kind === 'phone' && t.deviceId === d.id).map(t => t.connectBy - now())));
+        const relayDemand = { browser: demand(state.browserTickets), desktop: demand(state.desktopTickets) };
+        return send(res, 200, { version: VERSION, acknowledgements, commands, relayDemand, directory: buildDeviceDirectory(state, d, now()), nextPollMs: commands.length ? 1000 : nextPollMs });
       }
       if (req.method === 'POST' && path === '/api/login') {
         if (req.headers.origin !== browserOrigin) throw new Fault('ORIGIN_REJECTED', 403);
@@ -318,12 +325,16 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
         const d = state.devices[b.deviceId]; if (!canSee(s, d)) throw new Fault('DEVICE_SCOPE_DENIED', 403);
         if (!['view', 'control'].includes(b.mode)) throw new Fault('INVALID_DESKTOP_MODE');
         if (b.mode === 'control' && (s.role === 'viewer' || d.snapshot?.grants?.[s.principalId] === 'viewer')) throw new Fault('ROLE_DENIED', 403);
-        return send(res, 200, desktopTickets.issue({ kind:'phone', deviceId:d.id, principalId:s.principalId, sessionId:s.id, mode:b.mode }));
+        const issued = desktopTickets.issue({ kind:'phone', deviceId:d.id, principalId:s.principalId, sessionId:s.id, mode:b.mode });
+        notify({ topic: 'wake-desktop', deviceId: d.id });
+        return send(res, 200, issued);
       }
       if (req.method === 'POST' && path === '/api/browser-ticket') {
         const b = await body(req, 1024); fields(b, ['deviceId']); id(b.deviceId);
         const d = state.devices[b.deviceId]; if (!canSee(s, d)) throw new Fault('DEVICE_SCOPE_DENIED', 403);
-        return send(res, 200, browserTickets.issue({ kind: 'phone', deviceId: d.id, principalId: s.principalId, sessionId: s.id }));
+        const issued = browserTickets.issue({ kind: 'phone', deviceId: d.id, principalId: s.principalId, sessionId: s.id });
+        notify({ topic: 'wake-browser', deviceId: d.id });
+        return send(res, 200, issued);
       }
       if (req.method === 'GET' && path === '/api/me') return send(res, 200, { id: s.id, name: s.name, principalId: s.principalId, role: s.role, devices: s.devices, csrf: s.csrf, expiresAt: s.expiresAt, secure });
       if (req.method === 'GET' && path === '/api/push') return send(res, 200, { available: !!pushDriver, publicKey: pushDriver?.publicKey || null, subscribed: !!state.pushSubscriptions[s.id] });
@@ -357,10 +368,11 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
         const b = await body(req); fields(b, ['id', 'deviceId', 'action', 'body', 'createdAt', 'background']);
         id(b.id); id(b.deviceId);
         const payload = validateAction(b.action, b.body), digest = commandDigest(b.action, payload);
-        if (b.background !== undefined && (typeof b.background !== 'boolean' || b.action !== 'worker.detail' || b.background && payload.readHistory)) throw new Fault('INVALID_BACKGROUND_READ');
+        if (b.background !== undefined && (typeof b.background !== 'boolean' || b.action !== 'worker.detail' || b.background && (payload.readHistory || payload.page))) throw new Fault('INVALID_BACKGROUND_READ');
         if (!roleAllows(s.role, ACTIONS[b.action].role)) throw new Fault('ROLE_DENIED', 403);
         const d = state.devices[b.deviceId];
         if (!canSee(s, d) || !roleAllows(d.snapshot.grants[s.principalId], ACTIONS[b.action].role)) throw new Fault('DEVICE_SCOPE_DENIED', 403);
+        if ((b.action==='worker.detail' && payload.page || b.action==='read.mark' && payload.compact) && !d.snapshot?.capabilities?.includes('history-pages-v1')) throw new Fault('HISTORY_UNSUPPORTED',409);
         if (b.action.startsWith('session.') && !d.snapshot?.capabilities?.includes('desktop-sessions-v1')) throw new Fault('SESSION_UNSUPPORTED', 409);
         if (b.action==='diagnostics.report' && !d.snapshot?.capabilities?.includes('mobile-diagnostics-v1')) throw new Fault('DIAGNOSTICS_UNSUPPORTED',409);
         if (b.action==='usage.read' && payload.section==='accountQuota' && !d.snapshot?.capabilities?.includes('account-quota-v1')) throw new Fault('ACCOUNT_QUOTA_UNSUPPORTED',409);
@@ -472,5 +484,13 @@ export function createMobileHub({ stateFile, stateStore = null, origin, browserO
     return kind === 'connector' ? event.deviceId === actor.id && event.topic !== 'state' :
       event.sessionId === actor.id || event.topic === 'state' && canSee(actor, state.devices[event.deviceId]);
   };
-  return { server, state, persist, push, handle, realtime: { events, authorize, visible } };
+  // No raw cookie or bearer in hibernation attachments. oxActor is an internal
+  // request property, never sourced from HTTP headers or the RPC body.
+  function bind(req, kind) {
+    const actor = authorize(req, kind);
+    const key = kind === 'connector' ? actor.credentialHash : Object.keys(state.sessions).find(k => state.sessions[k] === actor);
+    if (!key) throw new Fault('LOGIN_REQUIRED', 401);
+    return {kind, key};
+  }
+  return { server, state, persist, push, handle, realtime: { events, authorize, visible, bind } };
 }

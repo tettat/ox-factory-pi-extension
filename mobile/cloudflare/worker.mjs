@@ -1,7 +1,9 @@
+import { SmartSockets } from './smart-socket.mjs';
 import { DurableObject } from 'cloudflare:workers';
 import { createCloudflareHubHandler, cloudflareError, CF_MAX_STATE } from '../cloudflare-runtime.mjs';
 import { createCloudflareStateStorage } from '../cloudflare-storage.mjs';
 import { nextImageSweep, expireImagePayloads } from '../image-retention.mjs';
+import { nextDeviceToolSweep, expireDeviceToolPayloads } from '../device-tools.mjs';
 import { authorizeChannel, BrowserRoom, BROWSER_PROTOCOL, ticketFromProtocols } from '../browser-relay-core.mjs';
 import { authorizeDesktop, DesktopRoom, DESKTOP_PROTOCOL, desktopTicket } from '../desktop-relay-core.mjs';
 
@@ -45,13 +47,18 @@ export class MobileHub extends DurableObject {
     super(ctx, env);
     const storage = createCloudflareStateStorage({ sql: ctx.storage.sql, transactionSync: fn => ctx.storage.transactionSync(fn) }, CF_MAX_STATE);
     this.ctx = ctx; this.storage = storage;
-    this.handler = createCloudflareHubHandler({ origin: env.ORIGIN, storage,
+    this.sockets = new SmartSockets(ctx,env.ORIGIN);
+    this.handler = createCloudflareHubHandler({ origin: env.ORIGIN, storage, sockets:this.sockets,
       onPersist: state => this.scheduleImages(state),
       exclusive: fn => ctx.blockConcurrencyWhile(fn), initialize: () => env.HUB_BOOTSTRAP_JSON ? JSON.parse(env.HUB_BOOTSTRAP_JSON) : null });
   }
   fetch(request) { return this.handler(request, request.headers.get('x-ox-internal-ip')); }
+  webSocketMessage(ws,raw) { return this.sockets.message(ws,raw,this.handler); }
+  webSocketClose(ws,code) { this.sockets.closed(ws); try { ws.close(code===1000?1000:1001); } catch {} }
+  webSocketError(ws) { this.sockets.closed(ws); try { ws.close(1011); } catch {} }
   async scheduleImages(state) {
-    const next = nextImageSweep(state);
+    const times = [nextImageSweep(state), nextDeviceToolSweep(state)].filter(x => x !== null);
+    const next = times.length ? Math.min(...times) : null;
     if (next === null) return;
     const previous = await this.ctx.storage.getAlarm();
     if (previous === null || next < previous) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
@@ -59,7 +66,8 @@ export class MobileHub extends DurableObject {
   async alarm() {
     await this.ctx.blockConcurrencyWhile(async () => {
       const state = this.storage.load(); if (!state) return;
-      if (expireImagePayloads(state)) this.storage.save(state);
+      const imagesChanged = expireImagePayloads(state), toolsChanged = expireDeviceToolPayloads(state);
+      if (imagesChanged || toolsChanged) this.storage.save(state);
       await this.scheduleImages(state);
     });
   }
@@ -68,7 +76,7 @@ export class MobileHub extends DurableObject {
 export class MobileBrowserRelay extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env); this.ctx = ctx;
-    this.room = new BrowserRoom({ hub: env.ORIGIN, authorize: authBrowser(env), peers: () => ctx.getWebSockets().map(ws => ({ ws, meta: ws.deserializeAttachment() })), save: p => p.ws.serializeAttachment(p.meta) });
+    this.room = new BrowserRoom({ deferReady:true, hub: env.ORIGIN, authorize: authBrowser(env), peers: () => ctx.getWebSockets().map(ws => ({ ws, meta: ws.deserializeAttachment() })), save: p => p.ws.serializeAttachment(p.meta) });
   }
   async fetch(request) {
     const meta = JSON.parse(request.headers.get('x-ox-channel')), [client, server] = Object.values(new WebSocketPair());
@@ -85,7 +93,7 @@ export class MobileBrowserRelay extends DurableObject {
 export class MobileDesktopRelay extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env); this.ctx = ctx;
-    this.room = new DesktopRoom({ hub: env.ORIGIN, authorize: authDesktop(env), peers: () => ctx.getWebSockets().map(ws => ({ ws, meta: ws.deserializeAttachment() })), save: p => p.ws.serializeAttachment(p.meta) });
+    this.room = new DesktopRoom({ deferReady:true, hub: env.ORIGIN, authorize: authDesktop(env), peers: () => ctx.getWebSockets().map(ws => ({ ws, meta: ws.deserializeAttachment() })), save: p => p.ws.serializeAttachment(p.meta) });
   }
   async fetch(request) {
     const meta = JSON.parse(request.headers.get('x-ox-channel')), [client, server] = Object.values(new WebSocketPair());

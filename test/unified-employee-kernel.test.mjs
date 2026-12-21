@@ -515,3 +515,29 @@ test('supports employee-to-employee comm inbox injection and work:assign permiss
   assert.equal(agiInbox[0].kind, 'task_result');
   assert.match(agiInbox[0].content, /完成派活/);
 });
+
+test('scheduled quiet polling notices new work and never hides pending jobs while ownership changes',async t=>{
+  const dir=makeTempDir(t);
+  let owns=true,turns=0;
+  const kernel=createUnifiedEmployeeKernel({
+    workersDir:dir,workers:makeWorkersMap(),pollIntervalMs:30,enablePollers:true,
+    productionFence:{assertExclusive(){if(!owns)throw new Error('fixture temporarily lost ownership');}},
+    backends:{codex:{run:async()=>{turns++;return {exitCode:0,output:'ok'};}}},
+  });
+  t.after(()=>kernel.close({force:true}));
+  grantPermission(dir,{subject:'阿吉',actions:['work:assign'],targets:['小码']});
+  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  await wait(140); // at least two quiet scheduled polls
+  owns=false;
+  const a=createWebTalkRequest(dir,{worker:'小码',message:'fixture'});
+  const b=createWorkerTaskRequest(dir,{from:'阿吉',to:'小码',task:'fixture'});
+  await wait(140);
+  assert.equal(turns,0);
+  assert.equal(getWebTalkRequest(dir,a.id).status,'pending');
+  assert.equal(getWorkerTaskRequest(dir,b.id).status,'pending');
+  owns=true; // no journal write is needed to unlock pending work
+  for(let i=0;i<120&&turns!==2;i++)await wait(40);
+  assert.equal(turns,2);
+  await kernel.wait('wt_'+a.id);await kernel.wait('wtask_'+b.id);
+  await wait(100);assert.equal(turns,2);
+});

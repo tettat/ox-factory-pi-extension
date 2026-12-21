@@ -40,6 +40,7 @@ class AppActivity : ComponentActivity() {
         val r=(application as OxApplication).voiceBubble.state.value.recipient ?: return
         if(repo.state.value.account==r.account&&repo.state.value.endpoint==r.origin){repo.selectDevice(r.device);repo.openWorker(r.worker)}
     }
+    override fun onUserInteraction(){super.onUserInteraction();repo.interacted()}
     override fun onPostResume(){super.onPostResume();(application as OxApplication).voiceBubble.resume(this)}
     override fun onStart() { super.onStart(); repo.visible(true); (application as OxApplication).phoneControl.foreground(true); (application as OxApplication).deviceTools.onForeground() }
     override fun onStop() { (application as OxApplication).phoneControl.foreground(false); repo.visible(false); super.onStop() }

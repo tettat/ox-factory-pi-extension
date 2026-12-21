@@ -139,7 +139,7 @@ fun detailEntries(detail: JSONObject, preview: Boolean = false): List<MessageEnt
         // Keep a hidden canonical job row as the terminal-state barrier. Actual
         // speech is rendered from its own public block, not concatenated here.
         val content = if(busy && public.any {it.kind=="progress"}) "" else if(busy && live.isNotBlank()) live else result.ifBlank { if(progressOnly && public.isEmpty()) live else "" }
-        val e = MessageEntry("job:${j.str("id")}", content, jobMessageTime(j,j.str("status")), kind="reply",state=j.str("status"),jobId=j.str("id"),attachments=j.arr("attachments").toString(),full=if(progressOnly) !preview else index >= jobs.size-10,progressOnly=progressOnly,
+        val e = MessageEntry("job:${j.str("id")}", content, jobMessageTime(j,j.str("status")), kind="reply",state=j.str("status"),jobId=j.str("id"),attachments=j.arr("attachments").toString(),full=if(progressOnly) !preview else j.optBoolean("full",index >= jobs.size-10),progressOnly=progressOnly,
             relatedJobId=if(j.str("deliveryMode")=="steer")j.str("queuedBehind") else "")
         // An empty terminal projection is still a state barrier for cached live
         // text. Persist it, but do not show an empty conversation bubble.
@@ -192,7 +192,7 @@ fun selectedCachedDevice(devices:List<HubDevice>,requested:String):String =
 fun HubUiState.withDevices(next:List<HubDevice>,syncedAt:Long):HubUiState {
     val chosen=selectedCachedDevice(next,selected)
     val base=mergeAttention(next).copy(selected=chosen,hasCache=true,lastSync=syncedAt,error="")
-    return if(chosen==selected)base else base.copy(activeWorker="",messages=emptyList(),avatarFiles=emptyMap(),usage=null,usageLoading=false,loadingWorker=false,workerLoadCompletedAt=0)
+    return if(chosen==selected)base else base.copy(activeWorker="",messages=emptyList(),history=ChatHistory(),avatarFiles=emptyMap(),usage=null,usageLoading=false,loadingWorker=false,workerLoadCompletedAt=0)
 }
 
 data class LocalAttachment(val id: String, val name: String, val mime: String, val size: Long, val path: String) {
@@ -212,9 +212,9 @@ data class HubUiState(val endpoint: String = "", val principal: String = "",
     val lastSync: Long = 0L, val error: String = "", val usage: JSONObject? = null, val usageLoading: Boolean = false,
     val theme: String = "paper", val reduceMotion: Boolean = false, val ready: Boolean = false, val chatFont: ChatFont = ChatFont.SYSTEM,
     val avatarFiles: Map<String,String> = emptyMap(), val imageUploads:List<ImageUpload> = emptyList(),val attachmentVersion:Long=0,
-    val imageCacheVersion:Long=0,val realtimeEnabled:Boolean=false,val realtimeConnected:Boolean=false,
+    val autoRoute:Boolean=false,val linkBudget:Int=0,val linkUnits:Int=-1,val imageCacheVersion:Long=0,val realtimeEnabled:Boolean=false,val realtimeConnected:Boolean=false,
     val attentionEdits: Map<Pair<String,String>, AttentionEdit> = emptyMap(),
-    val resolvingApprovals: Set<String> = emptySet(), val dismissedApprovals: Set<String> = emptySet(), val quota:QuotaPanelState=QuotaPanelState()) {
+    val resolvingApprovals: Set<String> = emptySet(), val dismissedApprovals: Set<String> = emptySet(), val quota:QuotaPanelState=QuotaPanelState(), val history:ChatHistory=ChatHistory()) {
     val device get() = devices.find { it.id == selected }
     val workers get() = device?.workers ?: emptyList()
     val writable get() = authenticated && device?.online == true && device?.role in listOf("operator","owner") && System.currentTimeMillis()-lastSync < 45000

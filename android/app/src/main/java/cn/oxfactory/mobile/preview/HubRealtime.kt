@@ -13,11 +13,28 @@ import java.util.concurrent.ConcurrentHashMap
 internal class HubRealtime(private val client:OkHttpClient,private val origin:String,
     private val onEvent:(String)->Unit = {}) {
     private val lock=Any()
+    private val frames=StateFrames()
+    @Volatile var mode="list"
+    private val receipts=LinkedHashSet<String>()
+    private fun received(id:String)=synchronized(lock){receipts.remove(id)}
+    suspend fun awaitReceipt(id:String,ms:Long) {
+        val before=version("receipt")
+        if(!ready || received(id))return
+        withTimeoutOrNull(ms){versions.first{!ready || (it["receipt"]?:0L)!=before && received(id)}}
+    }
+    fun sleepIfIdle(){
+        synchronized(lock){
+            if(pending.isNotEmpty() || opening!=null || !ready)return
+            val old=socket;socket=null;ready=false;frames.clear();receipts.clear()
+            old?.close(1000,"background")
+        }
+        event("disconnected")
+    }
     private val pending=ConcurrentHashMap<String,CompletableDeferred<JSONObject>>()
     private val versions=MutableStateFlow<Map<String,Long>>(emptyMap())
     @Volatile var ready=false;private set
     @Volatile private var closed=false
-    private var socket:WebSocket?=null
+    @Volatile private var socket:WebSocket?=null
     private var opening:CompletableDeferred<Boolean>?=null
     private var retryAt=0L
     fun version(topic:String)=versions.value[topic]?:0L
@@ -38,12 +55,20 @@ internal class HubRealtime(private val client:OkHttpClient,private val origin:St
                 val request=Request.Builder().url(origin+"/api/realtime").header("Origin",origin).build()
                 socket=client.newWebSocket(request,object:WebSocketListener(){
                     override fun onMessage(ws:WebSocket,text:String) {
+                        if(socket!==ws)return
                         if(text.length>16*1024*1024){ws.close(1009,"TOO_LARGE");return}
                         val v=runCatching{JSONObject(text)}.getOrNull()?:run{ws.close(1008,"INVALID_FRAME");return}
                         when(v.str("type")) {
                             "ready"->if(v.optInt("version")==1){synchronized(lock){if(socket!==ws||closed)return;ready=true;retryAt=0;opening=null;deferred.complete(true)};event("connected")}
                             "response"->pending.remove(v.str("id"))?.complete(v)
-                            "event"->v.str("topic").takeIf{it in setOf("state","receipt","phone-tools")}?.let(::event)
+                            "event"->{
+                                val topic=v.str("topic")
+                                if(topic=="receipt" && v.str("id").isNotBlank())synchronized(lock){
+                                    receipts.add(v.str("id"))
+                                    if(receipts.size>128)receipts.remove(receipts.first())
+                                }
+                                if(topic in setOf("state","receipt","phone-tools"))event(topic)
+                            }
                         }
                     }
                     override fun onFailure(ws:WebSocket,t:Throwable,response:Response?){lost(ws,deferred)}
@@ -61,7 +86,7 @@ internal class HubRealtime(private val client:OkHttpClient,private val origin:St
         synchronized(lock){
             deferred.complete(false)
             if(socket!==ws)return
-            socket=null;ready=false;opening=null;retryAt=System.currentTimeMillis()+3000
+            socket=null;ready=false;frames.clear();receipts.clear();opening=null;retryAt=System.currentTimeMillis()+3000
             pending.values.forEach{it.completeExceptionally(HubFailure(503,"REALTIME_DISCONNECTED",true))};pending.clear()
         }
         // Wake every consumer on a lost connection; nobody must wait an old poll
@@ -73,17 +98,24 @@ internal class HubRealtime(private val client:OkHttpClient,private val origin:St
         val id=UUID.randomUUID().toString();val result=CompletableDeferred<JSONObject>()
         val envelope=json("id" to id,"method" to if(body==null)"GET" else "POST","path" to path,"csrf" to csrf)
         if(body!=null)envelope.put("body",body)
+        if(path=="/api/state" && origin==CLOUD_LINK){frames.attach(envelope);envelope.put("mode",mode)}
+        val active=socket?:return null
         synchronized(lock){
             if(pending.size>=32)throw HubFailure(429,"RPC_BUSY")
+            if(socket!==active || !ready)return null
             pending[id]=result
-            if(socket?.send(envelope.toString())!=true){pending.remove(id);throw HubFailure(503,"REALTIME_DISCONNECTED",body!=null)}
+            if(!active.send(envelope.toString())){pending.remove(id);throw HubFailure(503,"REALTIME_DISCONNECTED",body!=null)}
         }
         try {
-            val response=withTimeoutOrNull(30000){result.await()}?:throw HubFailure(504,"REALTIME_TIMEOUT",body!=null)
+            val response=withTimeoutOrNull(if(body==null)12000L else 30000L){result.await()}?:run {
+                active.cancel()
+                throw HubFailure(504,"REALTIME_TIMEOUT",body!=null)
+            }
             val status=response.optInt("status",502);val data=response.obj("body")
             if(status !in 200..299)throw HubFailure(status,data.str("error","INVALID_RESPONSE"),data.optBoolean("mayHaveExecuted"))
+            if(path=="/api/state" && origin==CLOUD_LINK)return frames.apply(response)
             return data
         }finally{pending.remove(id)}
     }
-    fun close(){synchronized(lock){closed=true;ready=false;socket?.cancel();opening?.complete(false);opening=null;pending.values.forEach{it.completeExceptionally(IOException("连接已切换"))};pending.clear()}}
+    fun close(){synchronized(lock){closed=true;ready=false;frames.clear();receipts.clear();socket?.cancel();opening?.complete(false);opening=null;pending.values.forEach{it.completeExceptionally(IOException("连接已切换"))};pending.clear()}}
 }

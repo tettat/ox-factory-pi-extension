@@ -135,8 +135,8 @@ async function main() {
         desktopBridge = createConnectorMirrorBridge();
       } catch {}
     }
-    const adapter = createFactoryAdapter({ ...c, desktopBridge, localUsage: readLocalUsage, grants: () => readJson(file, {}).grants });
-    const connector = createConnector({ ...c, adapter });
+    const adapter = createFactoryAdapter({ ...c, persistHistory: true, desktopBridge, localUsage: readLocalUsage, grants: () => readJson(file, {}).grants });
+    const connector = createConnector({ ...c, adapter, smart:!!o['runtime-state'] && c.hub.startsWith('https://') });
     const controller = new AbortController();
     process.once('SIGINT', () => controller.abort()); process.once('SIGTERM', () => controller.abort()); process.once('exit', release);
     let previous = '';
@@ -146,7 +146,7 @@ async function main() {
         health(status, adapter.getDirectorySource());
         if (status !== previous) { console.log(`[mobile-connector] ${status}`); previous = status; }
       });
-    } finally { try { desktopBridge?.close?.(); } catch {} try { health('stopped'); } finally { release(); } }
+    } finally { try { adapter.close?.(); } catch {} try { desktopBridge?.close?.(); } catch {} try { health('stopped'); } finally { release(); } }
     return;
   }
   console.log('Commands: init (local development), hub-init (server), connector-import, enroll, hub, connector, pairing, push-init, doctor. Use --state path. Loopback HTTP requires --allow-loopback-http true. See mobile/README.md.');

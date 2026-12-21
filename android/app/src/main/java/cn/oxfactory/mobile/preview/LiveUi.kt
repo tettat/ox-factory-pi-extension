@@ -74,6 +74,8 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
     val activeSession=path.substringAfterLast('/');val sessionScope=key(scopeKey,s.authenticated,s.device?.role){rememberCoroutineScope()}
     var forkBusy by remember(scopeKey,s.activeWorker){mutableStateOf(false)}
     val openSession:(String)->Unit={id->if(path.isEmpty()){origin=s.activeWorker;if(origin.isNotEmpty())repo.closeWorker()};route="$scopeKey:"+listOf(path,id).filter{it.isNotEmpty()}.joinToString("/");sheet=""}
+    // Do not replace a live chat, editor, approval, desktop session or upload.
+    SideEffect { repo.switchWindow(tab==0 && sheet.isBlank() && !login && !directory && path.isBlank() && !mailbox && !forkBusy && project==null && !projectLoading && s.activeWorker.isBlank()) }
     val exitSession:()->Unit={if('/' in path){route="$scopeKey:"+path.substringBeforeLast('/')}else{route="";val w=origin;origin="";if(w.isNotEmpty())repo.openWorker(w) else directory=true}}
     val snackbar=remember { SnackbarHostState() }; val scope=rememberCoroutineScope()
     BackHandler(login && s.hasCache) {login=false}
@@ -105,7 +107,10 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
                         else if(sheet=="phoneControl") PhoneControlPage {sheet=""}
                         else if(sheet=="deviceTools") DeviceToolsPage {sheet=""}
                         else if(sheet=="chatFont") ChatFontPage(s.chatFont,repo::chatFont,{sheet=""})
-                        else if(worker!=null && mailbox) LiveMailbox(s,worker,{mailbox=false})
+                        else if(worker!=null && mailbox) {
+                            LaunchedEffect(s.account,s.selected,worker.id,s.history.visit){repo.openMailbox()}
+                            LiveMailbox(s,worker,{mailbox=false})
+                        }
                         else if(worker!=null) LiveChat(repo,s,worker,{repo.closeWorker()},{sheet=if(sheet in listOf("workerMenu","attention"))"" else "workerMenu"},{sheet="outbox"}) {
                             WorkerOverflowMenu(repo,s,worker,sheet,{sheet=""},{sheet="attention"},{sheet="workerMenu"},{sheet="";mailbox=true},forkBusy){
                                 if (!forkBusy) {
@@ -162,6 +167,8 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
                 val pendingApproval = s.activeApproval()
                 if (pendingApproval != null && s.device != null) {
                     val busy = pendingApproval.requestId in s.resolvingApprovals
+                    var overdue by remember(pendingApproval.requestId,busy){mutableStateOf(false)}
+                    LaunchedEffect(pendingApproval.requestId,busy){if(busy){kotlinx.coroutines.delay(2200);overdue=true}}
                     val devId = s.device!!.id
                     val devName = s.device!!.name
                     AlertDialog(
@@ -190,7 +197,7 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
                                     )
                                 }
                                 Text(
-                                    "确认后会立即同步给电脑端执行；也可在电脑弹窗直接处理。",
+                                    if(overdue)"正在等待电脑确认，不用在电脑上重复点击。" else "本次决定同步给电脑，也可直接在电脑处理。",
                                     color = fc.secondary,
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -204,7 +211,7 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
                                         if (msg.isNotBlank()) scope.launch { snackbar.showSnackbar(msg) }
                                     }
                                 }
-                            ) { Text(if (busy) "提交中…" else "允许") }
+                            ) { Text(if (busy) "等待回执…" else "允许") }
                         },
                         dismissButton = {
                             TextButton(
@@ -346,6 +353,7 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
             TextButton({endpoint=HOME_LAN_HTTP_ORIGIN;realtime=false;password=""},enabled=!waiting) {Text("家中普通")}
             TextButton({endpoint=HOME_LAN_HTTP_ORIGIN;realtime=true;password=""},enabled=!waiting) {Text("家中极速")}
         }
+        if(endpoint.trimEnd('/')==CLOUD_LINK)Text("公网极速 · 实时连接，不可用时自动切回 HTTPS",style=MaterialTheme.typography.bodySmall,color=fc.secondary)
         if(endpoint==HOME_LAN_HTTP_ORIGIN)Text(if(realtime)"极速 · WebSocket 实时连接" else "普通 · HTTP 连接",style=MaterialTheme.typography.bodySmall,color=fc.secondary,modifier=Modifier.padding(bottom=8.dp))
         OutlinedTextField(password,{password=it},Modifier.fillMaxWidth().focusRequester(passwordFocus),enabled=!waiting,label={Text("配对密码（首次连接）")},singleLine=true,visualTransformation=PasswordVisualTransformation(),shape=RoundedCornerShape(14.dp),
             keyboardOptions=HubPasswordKeyboardOptions,keyboardActions=KeyboardActions(onDone={keyboard?.hide();focus.clearFocus()}))
@@ -360,10 +368,14 @@ fun deliveryLabel(phase: String) = when(phase) { "preparing"->"准备发送"; "s
 
 @Composable private fun LiveSettings(repo: HubRepository,s: HubUiState,connect:()->Unit,clear:()->Unit,font:()->Unit,deviceTools:()->Unit,phoneControl:()->Unit,voiceBubble:()->Unit,mirror:()->Unit) {
     var confirmLogout by remember {mutableStateOf(false)}
+    val quotaLine=when(s.linkBudget){2->"保护发送";1->"减少预读";else->"正常"}
     var about by remember {mutableStateOf(false)}
     LazyColumn(contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(20.dp)) {
-        item {CardGroup {RowAction(Icons.Outlined.Link,"连接与设备",if(!s.authenticated) "未登录" else if(s.realtimeConnected)"极速已连接" else if(s.realtimeEnabled)"普通通道" else "已登录",subtitle=runCatching {java.net.URI(s.endpoint).host}.getOrDefault(s.endpoint),onClick=connect);Hairline();RowAction(Icons.Outlined.Lock,"退出当前登录",onClick={confirmLogout=true})}}
+        item {CardGroup {RowAction(Icons.Outlined.Link,"连接与设备",if(!s.authenticated) "未登录" else if(s.realtimeConnected)"极速已连接" else if(s.realtimeEnabled)"普通通道" else "已登录",subtitle=if(s.authenticated && s.endpoint==CLOUD_LINK && s.linkUnits>=0) "CF · 今日 Hub 估算 ${s.linkUnits} 次 · $quotaLine" else runCatching {java.net.URI(s.endpoint).host}.getOrDefault(s.endpoint),onClick=connect);Hairline();RowAction(Icons.Outlined.Lock,"退出当前登录",onClick={confirmLogout=true})}}
         item {CardGroup {RowAction(Icons.Outlined.Palette,"深色模式",onClick={repo.theme(if(s.theme=="night") "paper" else "night")},trailing={Switch(s.theme=="night",{repo.theme(if(it) "night" else "paper")})});Hairline();RowAction(Icons.Outlined.TextFields,"聊天字体",s.chatFont.label,onClick=font);Hairline();RowAction(Icons.Outlined.Animation,"减少动态效果",onClick={repo.reduceMotion(!s.reduceMotion)},trailing={Switch(s.reduceMotion,repo::reduceMotion)})}}
+        if(s.authenticated && (s.endpoint==HOME_LAN_HTTP_ORIGIN || s.autoRoute)) item {CardGroup {
+            RowAction(Icons.Outlined.Link,"智能线路",subtitle="仅信任本次家中 Wi-Fi。员工列表空闲时优先局域网，离开或掉线切回已配对的公网。",onClick={repo.autoRoute(!s.autoRoute)},trailing={Switch(s.autoRoute,repo::autoRoute)})
+        }}
         item {CardGroup {if(s.authenticated){RowAction(Icons.Outlined.Link,"电脑网页",onClick=mirror);Hairline()};RowAction(Icons.Outlined.BubbleChart,"语音接线球",onClick=voiceBubble);Hairline();RowAction(Icons.Outlined.PhoneAndroid,"手机工具",onClick=deviceTools);Hairline();RowAction(Icons.Outlined.TouchApp,"手机控制",onClick=phoneControl)}}
         item {CardGroup {RowAction(Icons.Outlined.Storage,"清除聊天缓存",subtitle="已读取的消息在本机持续保存",onClick=clear)}}
         item {CardGroup {RowAction(Icons.Outlined.Info,"关于牛马工厂",BuildConfig.VERSION_NAME,onClick={about=true})}}

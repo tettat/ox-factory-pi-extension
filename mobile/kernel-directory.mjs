@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { createDirectoryJobs, warmCursors } from './directory-jobs.mjs';
-import { buildWorkerJobUnreadSummary, webJobReadFile, readWebJobReadState } from '../web-job-read.mjs';
+import { jobEventCursor, buildWorkerJobUnreadSummary, readWebJobReadState } from '../web-job-read.mjs';
 import { listWebTalkRequests, webTalkRequestsFile } from '../web-talk.mjs';
 import { readWorkerAttention, decorateWorkerAttention } from '../worker-attention.mjs';
 import { markdownPreviewText } from '../markdown-preview.mjs';
@@ -14,17 +14,14 @@ const later = (...times) => times.filter(Boolean).sort().at(-1) || null;
 // The kernel supplies live roster/status/model. Older unified kernels omit
 // the phone's read receipts and last conversation preview from their roster.
 // Enrich only display reads, using the same journals/cursors as desktop.
-export function createKernelDirectoryView(workersDir, now = Date.now) {
-  const scan = createDirectoryJobs(workersDir);
-  let jobView, requests, flight;
+export function createKernelDirectoryView(workersDir, now = Date.now, scan = createDirectoryJobs(workersDir), cursor = jobEventCursor) {
+  let requests, flight;
   async function jobsView() {
-    const time = now(), reads = stamp(webJobReadFile(workersDir));
-    if (jobView?.reads === reads && time >= jobView.at && time - jobView.at < 5000) return jobView;
     const jobs = await scan();
     // Warm the existing cursor cache incrementally, especially after a restart.
     // The factory still computes the authoritative unread count below.
-    await warmCursors(jobs, readWebJobReadState(workersDir));
-    const unread = buildWorkerJobUnreadSummary(workersDir, jobs).byWorker, last = new Map(), reply = new Map();
+    await warmCursors(jobs, readWebJobReadState(workersDir), cursor);
+    const unread = buildWorkerJobUnreadSummary(workersDir, jobs, cursor).byWorker, last = new Map(), reply = new Map();
     for (const j of jobs) {
       const at = j.updatedAt || j.finishedAt || j.createdAt;
       if (at && at > (last.get(j.worker) || '')) last.set(j.worker, at);
@@ -33,7 +30,7 @@ export function createKernelDirectoryView(workersDir, now = Date.now) {
       if (!body?.trim() || at < (reply.get(j.worker)?.updatedAt || '')) continue;
       reply.set(j.worker, { updatedAt: at, contentPreview: markdownPreviewText(body, { max: 120 }) });
     }
-    return jobView = { at: time, reads, unread, last, reply, recent: jobs.slice(-100) };
+    return { unread, last, reply, recent: jobs.slice(-100) };
   }
   function requestTimes() {
     const sig = stamp(webTalkRequestsFile(workersDir));

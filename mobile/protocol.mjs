@@ -43,7 +43,7 @@ function sessionBody(method,b){
 export const ACTIONS = {
   ...Object.fromEntries(Object.entries(sessionFields).map(([name,fields])=>['session.'+name,{fields,role:'owner',transient:true}])),
   'diagnostics.report': { fields: ['events'], role: 'viewer', transient: true },
-  'worker.detail': { fields: ['worker', 'readHistory', 'preview'], role: 'viewer' },
+  'worker.detail': { fields: ['worker', 'readHistory', 'preview', 'page', 'base'], role: 'viewer' },
   'avatars.read': { fields: ['workers'], role: 'viewer', transient: true },
   'worker.attention.read': { fields: [], role: 'viewer' },
   'worker.attention.update': { fields: ['worker', 'manager', 'attention'], role: 'owner' },
@@ -58,7 +58,7 @@ export const ACTIONS = {
   'usage.read': { fields: ['date', 'days', 'section', 'refresh'], role: 'viewer' },
   'project.detail': { fields: ['projectId'], role: 'viewer' },
   'project.doc': { fields: ['projectId', 'ref'], role: 'viewer' },
-  'read.mark': { fields: ['worker', 'tokens'], role: 'operator', transient: true },
+  'read.mark': { fields: ['worker', 'tokens', 'compact'], role: 'operator', transient: true },
   'talk.send': { fields: ['worker', 'message', 'mode', 'attachmentIds'], role: 'operator' },
   'talk.queue.control': { fields: ['worker','originalId','requestId','intent'], role: 'operator' },
   'talk.queue.status': { fields: ['worker','originalId','requestId','controlId'], role: 'operator' },
@@ -115,6 +115,14 @@ export function validateAction(action, body) {
     out.workers = body.workers.map(value => string(value, 160));
     if (new Set(out.workers).size !== out.workers.length || out.workers.some(value => value === '*' || value.startsWith('remote:') || /[/\\]/.test(value))) throw new Fault('INVALID_AVATAR_BATCH');
   }
+  if (Object.hasOwn(body,'page')) {
+    if(typeof body.page!=='string'||!/^[A-Za-z0-9_-]{1,1024}$/.test(body.page)||body.preview||(body.page!=='head' && body.readHistory))throw new Fault('INVALID_HISTORY_PAGE');
+    out.page=body.page;
+  }
+  if (Object.hasOwn(body,'base')) {
+    if(body.page!=='head'||typeof body.base!=='string'||!/^[0-9a-f]{64}$/.test(body.base))throw new Fault('INVALID_HISTORY_BASE');
+    out.base=body.base;
+  }
   if (Object.hasOwn(body, 'preview')) {
     if (typeof body.preview !== 'boolean' || body.preview && body.readHistory) throw new Fault('INVALID_PREVIEW');
     out.preview = body.preview;
@@ -158,6 +166,10 @@ export function validateAction(action, body) {
   }
   if (action === 'read.mark') {
     if (!Array.isArray(body.tokens) || !body.tokens.length || body.tokens.length > 40 || new Set(body.tokens).size !== body.tokens.length) throw new Fault('INVALID_READ_RECEIPTS');
+    if(Object.hasOwn(body,'compact')){
+      if(body.compact!==true)throw new Fault('INVALID_READ_RECEIPTS');
+      out.compact=true;
+    }
     out.tokens = body.tokens.map(value => string(value, 2048));
   }
   if (['image.read', 'image.read.part', 'image.preview'].includes(action) && !out.attachmentId) throw new Fault('ATTACHMENT_REQUIRED');

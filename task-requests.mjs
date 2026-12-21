@@ -1,4 +1,5 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { requestView } from './journal-view.mjs';
+import { appendFileSync, closeSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { normalizeSourceDevice, sameSourceDevice } from './source-device.mjs';
 
@@ -42,22 +43,6 @@ export function normalizeWorkerTaskMode(value) {
 function appendJsonl(file, entry) {
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, `${JSON.stringify(entry)}\n`, "utf8");
-}
-
-function readJsonl(file) {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
 }
 
 function lockName(id) {
@@ -173,113 +158,96 @@ export function createWorkerTaskRequest(workersDir, input, { trustedSourceDevice
   }
 }
 
-export function listWorkerTaskRequests(workersDir, { from, to, worker, limit = 200 } = {}) {
-  const events = readJsonl(workerTaskRequestsFile(workersDir));
-  const byId = new Map();
-  const history = new Map();
-  for (const event of events) {
-    const id = event.id || event.requestId;
-    if (!id) continue;
-    if (!history.has(id)) history.set(id, []);
-    history.get(id).push(event);
-    if (REQUEST_EVENT_TYPES.has(event.type)) {
-      byId.set(id, {
-        ...event,
+const index = requestView(REQUEST_EVENT_TYPES, (state, event) => {
+  if (event.type === "claimed") {
+    if (state.status === "pending") {
+      Object.assign(state, {
+        status: "processing",
+        claimedAt: event.claimedAt,
+        claimedBy: event.claimedBy || null,
+      });
+    }
+  } else if (event.type === "claim_released") {
+    if (state.status === "processing") {
+      Object.assign(state, {
         status: "pending",
-      });
-      continue;
-    }
-    const state = byId.get(id);
-    if (!state) continue;
-    if (event.type === "claimed") {
-      if (state.status === "pending") {
-        Object.assign(state, {
-          status: "processing",
-          claimedAt: event.claimedAt,
-          claimedBy: event.claimedBy || null,
-        });
-      }
-    } else if (event.type === "claim_released") {
-      if (state.status === "processing") {
-        Object.assign(state, {
-          status: "pending",
-          recoveredAt: event.recoveredAt,
-          recoveredBy: event.recoveredBy || null,
-          recoveryReason: event.reason || "worker task processing claim timed out",
-          previousClaimedAt: state.claimedAt || null,
-          previousClaimedBy: state.claimedBy || null,
-          claimedAt: null,
-          claimedBy: null,
-        });
-      }
-    } else if (event.type === "accepted") {
-      Object.assign(state, {
-        status: "accepted",
-        acceptedAt: event.acceptedAt,
-        jobId: event.jobId || null,
-        deliveryMode: event.deliveryMode || null,
-        resolvedMode: event.deliveryMode || null,
-        placement: event.placement || null,
-      });
-    } else if (event.type === "failed") {
-      Object.assign(state, {
-        status: "failed",
-        failedAt: event.failedAt,
-        error: event.error || "worker task request failed",
-      });
-    } else if (event.type === "edited") {
-      Object.assign(state, {
-        task: event.task || state.task,
-        project: event.project || state.project || "factory-task",
-        cwd: event.cwd == null ? state.cwd : event.cwd,
-        mode: event.mode || state.mode || "auto",
-        editedAt: event.editedAt,
-        editedBy: event.from || null,
-      });
-    } else if (event.type === "cancelled") {
-      Object.assign(state, {
-        status: "cancelled",
-        cancelledAt: event.cancelledAt,
-        cancelReason: event.reason || "worker task request cancelled",
-        cancelledBy: event.from || null,
-      });
-    } else if (event.type === "reported") {
-      Object.assign(state, {
-        status: "reported",
-        reportedAt: event.reportedAt,
-        jobId: event.jobId || state.jobId || null,
-        resultStatus: event.resultStatus || null,
-        resultMessageId: event.messageId || null,
-        resultSummary: event.summary || "",
+        recoveredAt: event.recoveredAt,
+        recoveredBy: event.recoveredBy || null,
+        recoveryReason: event.reason || "worker task processing claim timed out",
+        previousClaimedAt: state.claimedAt || null,
+        previousClaimedBy: state.claimedBy || null,
+        claimedAt: null,
+        claimedBy: null,
       });
     }
+  } else if (event.type === "accepted") {
+    Object.assign(state, {
+      status: "accepted",
+      acceptedAt: event.acceptedAt,
+      jobId: event.jobId || null,
+      deliveryMode: event.deliveryMode || null,
+      resolvedMode: event.deliveryMode || null,
+      placement: event.placement || null,
+    });
+  } else if (event.type === "failed") {
+    Object.assign(state, {
+      status: "failed",
+      failedAt: event.failedAt,
+      error: event.error || "worker task request failed",
+    });
+  } else if (event.type === "edited") {
+    Object.assign(state, {
+      task: event.task || state.task,
+      project: event.project || state.project || "factory-task",
+      cwd: event.cwd == null ? state.cwd : event.cwd,
+      mode: event.mode || state.mode || "auto",
+      editedAt: event.editedAt,
+      editedBy: event.from || null,
+    });
+  } else if (event.type === "cancelled") {
+    Object.assign(state, {
+      status: "cancelled",
+      cancelledAt: event.cancelledAt,
+      cancelReason: event.reason || "worker task request cancelled",
+      cancelledBy: event.from || null,
+    });
+  } else if (event.type === "reported") {
+    Object.assign(state, {
+      status: "reported",
+      reportedAt: event.reportedAt,
+      jobId: event.jobId || state.jobId || null,
+      resultStatus: event.resultStatus || null,
+      resultMessageId: event.messageId || null,
+      resultSummary: event.summary || "",
+    });
   }
+});
+
+export function listWorkerTaskRequests(workersDir, { from, to, worker, limit = 200 } = {}) {
   const target = worker || to;
-  return [...byId.values()]
-    .filter((request) => !from || request.from === from)
-    .filter((request) => !target || request.to === target)
-    .map((request) => ({ ...request, events: history.get(request.id) || [] }))
-    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
-    .slice(-Math.max(1, Number(limit) || 200));
+  return structuredClone(index.select(workerTaskRequestsFile(workersDir), limit, r => (!from || r.from === from) && (!target || r.to === target)));
+}
+
+export function hasProcessingWorkerTasks(workersDir) {
+  return index.select(workerTaskRequestsFile(workersDir), 10000).some(r => r.status === "processing");
 }
 
 export function listPendingWorkerTaskRequests(workersDir, { limit = 50 } = {}) {
-  return listWorkerTaskRequests(workersDir, { limit: 10000 })
+  return structuredClone(index.select(workerTaskRequestsFile(workersDir), 10000)
     .filter((request) => request.status === "pending")
-    .slice(0, Math.max(1, Number(limit) || 50));
+    .slice(0, Math.max(1, Number(limit) || 50)));
 }
 
 export function getWorkerTaskRequest(workersDir, requestId) {
   const id = String(requestId || "").trim();
   if (!id) return null;
-  return listWorkerTaskRequests(workersDir, { limit: 10000 }).find((request) => request.id === id) || null;
+  return structuredClone(index.select(workerTaskRequestsFile(workersDir), 10000).find((request) => request.id === id) || null);
 }
 
 export function findWorkerTaskRequestByExecutionKey(workersDir, executionKey) {
   const key = String(executionKey || "").trim();
   if (!key) return null;
-  return listWorkerTaskRequests(workersDir, { limit: 10000 })
-    .find((request) => request.executionKey === key) || null;
+  return structuredClone(index.select(workerTaskRequestsFile(workersDir), 10000).find(r => r.executionKey === key) || null);
 }
 
 export function claimWorkerTaskRequest(workersDir, { requestId, claimedBy = "pi" } = {}) {
@@ -312,7 +280,7 @@ export function recoverStaleWorkerTaskRequests(workersDir, {
   const timeout = normalizeTimeoutMs(timeoutMs);
   const nowMs = now instanceof Date ? now.getTime() : toTimeMs(now);
   if (!Number.isFinite(nowMs) || nowMs <= 0) return [];
-  const staleRequests = listWorkerTaskRequests(workersDir, { limit: Math.max(1, Number(limit) || 1000) })
+  const staleRequests = index.select(workerTaskRequestsFile(workersDir), Math.max(1, Number(limit) || 1000))
     .filter((request) => {
       if (request.status !== "processing") return false;
       const claimedAtMs = toTimeMs(request.claimedAt);

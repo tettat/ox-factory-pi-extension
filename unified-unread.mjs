@@ -4,8 +4,7 @@ import { readWorkerAttention, workerAttention } from './worker-attention.mjs';
 
 // Same history window as the Web roster. Share the read ledger, never touch
 // employee inbox receipts when a human reads a conversation.
-function snapshot(dir) {
-  const jobs = listHealthyJobs(dir, { limit: 1000 });
+function snapshot(dir, jobs = listHealthyJobs(dir, { limit: 1000 })) {
   return { jobs, byWorker: buildWorkerJobUnreadSummary(dir, jobs).byWorker, attention: readWorkerAttention(dir) };
 }
 
@@ -14,8 +13,8 @@ function visibleUnread(view, name) {
     ? view.byWorker.get(name) : undefined;
 }
 
-export function projectUnifiedUnread(dir) {
-  const view = snapshot(dir);
+export function projectUnifiedUnread(dir, jobs) {
+  const view = snapshot(dir, jobs);
   return name => {
     const unread = visibleUnread(view, name);
     return { humanUnreadCount: unread?.unreadJobs || 0, lastUnreadAt: unread?.lastUnreadAt || null };

@@ -1,3 +1,4 @@
+import { journalView } from './journal-view.mjs';
 import {
   appendFileSync,
   existsSync,
@@ -111,21 +112,13 @@ function appendJsonl(file, entry) {
   appendFileSync(file, `${JSON.stringify(entry)}\n`, "utf8");
 }
 
-function readJsonl(file) {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
-}
+const mailbox = journalView(() => ({ messages: [], reads: new Map() }), (view, entry) => {
+  if (entry.type === "message") view.messages.push(entry);
+  if (entry.type !== "read") return;
+  let byId = view.reads.get(entry.worker);
+  if (!byId) view.reads.set(entry.worker, byId = new Map());
+  if (!byId.has(entry.messageId)) byId.set(entry.messageId, entry);
+});
 
 function initialPermissionsState() {
   return { version: 1, grants: [] };
@@ -353,19 +346,14 @@ function messageVisibleTo(message, worker, includeSent) {
 export function listMessages(workersDir, { worker, unreadOnly = false, includeSent = false, limit = 50 } = {}) {
   const name = String(worker || "").trim();
   if (!name) throw new Error("worker 不能为空");
-  const entries = readJsonl(messagesFile(workersDir));
-  const reads = new Set(
-    entries
-      .filter((entry) => entry.type === "read" && entry.worker === name)
-      .map((entry) => entry.messageId),
-  );
-
+  const { messages: entries, reads: byWorker } = mailbox(messagesFile(workersDir));
+  const reads = byWorker.get(name) || new Map();
   const messages = entries
     .filter((entry) => messageVisibleTo(entry, name, includeSent))
     .map((entry) => ({ ...entry, read: reads.has(entry.id) }))
     .filter((entry) => !unreadOnly || !entry.read)
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  return messages.slice(-Math.max(1, Number(limit) || 50));
+  return structuredClone(messages.slice(-Math.max(1, Number(limit) || 50)));
 }
 
 export function markMessageRead(workersDir, { messageId, worker }) {
@@ -373,8 +361,8 @@ export function markMessageRead(workersDir, { messageId, worker }) {
   const name = String(worker || "").trim();
   if (!id) throw new Error("messageId 不能为空");
   if (!name) throw new Error("worker 不能为空");
-  const existing = readJsonl(messagesFile(workersDir)).find((entry) => entry.type === "read" && entry.messageId === id && entry.worker === name);
-  if (existing) return existing;
+  const existing = mailbox(messagesFile(workersDir)).reads.get(name)?.get(id);
+  if (existing) return structuredClone(existing);
   const event = {
     type: "read",
     messageId: id,

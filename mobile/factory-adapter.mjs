@@ -9,7 +9,10 @@ import { createFactoryReader } from './factory-reader.mjs';
 import { acceptDiagnostics } from './mobile-diagnostics-store.mjs';
 import { journalProjection } from './journal-projection.mjs';
 import { createKernelDirectoryView } from './kernel-directory.mjs';
-import { warmCursors } from './directory-jobs.mjs';
+import { historyCursors } from './history-cursors.mjs';
+import { historyPage, historyDeltas } from './history-page.mjs';
+import { readWebJobReadState } from '../web-job-read.mjs';
+import { createDirectoryJobs, warmCursors } from './directory-jobs.mjs';
 import { validateHubUrl } from './connector.mjs';
 // Local-only factory boundary. No arbitrary paths, URLs, shell commands or app-server RPC.
 import { join } from 'node:path';
@@ -18,7 +21,7 @@ import { readFileSync, openSync, readSync, closeSync, statSync } from 'node:fs';
 // or let one damaged outsource job disconnect all employee messaging.
 import { listHealthyJobs as listJobs, tailJobEvents, latestReplyFromEvents } from '../jobs.mjs';
 import { hasPermission, listMessages } from '../comm.mjs';
-import { createWebTalkRequest, listWebTalkRequests } from '../web-talk.mjs';
+import { createWebTalkRequest, listWebTalkRequests, webTalkRequestsFile } from '../web-talk.mjs';
 import { createWorkerTaskRequest, listWorkerTaskRequests, workerTaskRequestsFile } from '../task-requests.mjs';
 import { createFactoryTask, getFactoryTask, listFactoryTasks, updateFactoryTask, factoryTasksFile } from '../task-board.mjs';
 import { listProjects as listStoredProjects, projectsFile } from '../projects.mjs';
@@ -73,10 +76,35 @@ function projectView(p, full = false) {
     truncated: todos.length > 100 || members.length > 100 || rows(p.progress).length > 30 || rows(p.links).length > 200 };
 }
 
-export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureLoopback=false, allowInsecureLanOrigin='', factoryUrl = 'http://127.0.0.1:8787', grants, registry, now = Date.now, factoryFetch = fetch, avatarConvert, desktopBridge = null, accountQuota = null, factoryQuotaUrl, localUsage = null } = {}) {
+export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureLoopback=false, allowInsecureLanOrigin='', factoryUrl = 'http://127.0.0.1:8787', grants, registry, now = Date.now, factoryFetch = fetch, avatarConvert, desktopBridge = null, accountQuota = null, factoryQuotaUrl, localUsage = null, persistHistory = false } = {}) {
   const reader = createFactoryReader({ workersDir, factoryUrl, factoryFetch }), { base } = reader;
   const readAccountQuota=accountQuota ?? createLocalAccountQuota({workersDir,now,factoryQuotaUrl});
-  const kernelDirectory = createKernelDirectoryView(workersDir, now);
+  const directoryJobs=createDirectoryJobs(workersDir,{watchChanges:persistHistory,clock:now});
+  const cursorFor=historyCursors(persistHistory?stateDir:null);
+  const delta=historyDeltas();
+  const kernelDirectory = createKernelDirectoryView(workersDir, now, directoryJobs, cursorFor);
+  // Only the mobile display fields; never replay a cached request for a write.
+  const requestPages=new Map();
+  function requestsFor(worker){
+    let pages=requestPages.get(worker);
+    if(!pages){
+      if(requestPages.size>=4)requestPages.delete(requestPages.keys().next().value);
+      pages={
+        talk:journalProjection(webTalkRequestsFile(workersDir),()=>{
+          const rows=listWebTalkRequests(workersDir,{worker,limit:Number.MAX_SAFE_INTEGER});
+          let latest='';
+          for(const r of rows){
+            const time=r.acceptedAt||r.createdAt||r.editedAt;
+            if(time>latest)latest=time;
+          }
+          return {talkRequests:rows.map(requestView),latest};
+        }),
+        tasks:journalProjection(workerTaskRequestsFile(workersDir),()=>listWorkerTaskRequests(workersDir,{to:worker,limit:Number.MAX_SAFE_INTEGER}).map(requestView))
+      };
+      requestPages.set(worker,pages);
+    }
+    return {...pages.talk(),requests:pages.tasks()};
+  }
   const file = join(stateDir, 'factory-ledger.json');
   const ledger = readJson(file, { version: 1, receipts: {}, uploads: {} });
   const save = () => writeJson(file, ledger);
@@ -87,7 +115,7 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
     return {projects:all.slice(0,200).map(p=>projectView(p)),projectsTruncated:all.length>200};});
   const usageCache = new Map(), usageFlights = new Map();
   let usageRetryAt = 0;
-  const readState = createReadState({ workersDir, now });
+  const readState = createReadState({ workersDir, now, cursorFor });
   const imageUploads = createImageUploads({ stateDir, now, createAttachment: input => createTalkAttachment(workersDir, input) });
   const imagePreview = createImagePreviews();
   const avatars = createFactoryAvatars({ workersDir, now, convert: avatarConvert });
@@ -222,7 +250,7 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
     try { ({projects, projectsTruncated}=snapshotProjects()); }
     catch { projectsAvailable = false; } // A broken project index must not take employee messaging offline.
     const desktopApprovals = desktopBridge ? await readApprovals() : undefined;
-    return { protocolVersion: 1, observedAt, reachable: true, workers: ws, usageDate: localDate(now()), capabilities: ['usage.read', 'mobile-diagnostics-v1', 'account-quota-v1', 'worker-activity-v1', 'project.detail', 'project.doc', 'read-sync-v1', 'read-history-v1', 'conversation-preview-v1', 'image-chunks-v1', 'image-previews-v1', 'avatar-thumbnails-v1', ...(queueRuntimeReady(workersDir)?['talk-queue-control-v1']:[]), ...(attentionSupported ? ['worker-attention-v1'] : []), 'reply-images-v1', ...(desktopBridge ? ['desktop-approvals-v1'] : []), ...sessionCapability()], projects, projectsAvailable, projectsTruncated,
+    return { protocolVersion: 1, observedAt, reachable: true, workers: ws, usageDate: localDate(now()), capabilities: ['usage.read', 'mobile-diagnostics-v1', 'account-quota-v1', 'worker-activity-v1', 'project.detail', 'project.doc', 'read-sync-v1', 'read-history-v1', 'history-pages-v1', 'conversation-preview-v1', 'image-chunks-v1', 'image-previews-v1', 'avatar-thumbnails-v1', ...(queueRuntimeReady(workersDir)?['talk-queue-control-v1']:[]), ...(attentionSupported ? ['worker-attention-v1'] : []), 'reply-images-v1', ...(desktopBridge ? ['desktop-approvals-v1'] : []), ...sessionCapability()], projects, projectsAvailable, projectsTruncated,
       ...(desktopApprovals !== undefined ? { desktopApprovals } : {}),
       jobs: (recent ?? listJobs(workersDir, { limit: 100 })).filter(j => allowed.has(j.worker)).map(jobView),
       tasks: snapshotTasks(),
@@ -272,6 +300,9 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
       let res;
       try { res = await desktopBridge.replyApproval(body.requestId, body.allow); }
       catch (err) { throw new Fault(err?.message === 'EMBEDDED_BROWSER_OFFLINE' ? 'DESKTOP_UNAVAILABLE' : 'APPROVAL_REPLY_FAILED', 503); }
+      if (res?.requestId !== body.requestId || res?.ok !== body.allow || typeof res.resolved !== 'boolean') {
+        throw new Fault('APPROVAL_REPLY_UNCONFIRMED', 503);
+      }
       cachedApprovals = cachedApprovals.filter(a => a.requestId !== body.requestId);
       return { resolved: Boolean(res?.resolved), requestId: body.requestId, allow: body.allow };
     }
@@ -296,7 +327,7 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
         relatedJobs: { total: count(result.relatedJobs?.total), recent: rows(result.relatedJobs?.recent).slice(0, 20).map(j => ({ ...jobView(j), project: p.id })) },
         responsibilities: rows(result.relatedResponsibilities).slice(0, 100).map(r => ({ worker: text(r.worker, 160), scope: text(r.scope, 200), relation: text(r.relation, 80), note: text(r.note, 1000) })) };
     }
-    const { entries: ws, source } = await workers(command.action === 'worker.detail');
+    const { entries: ws, source } = await workers(command.action === 'worker.detail' && !body.page);
     if(command.action==='talk.send'){
       grant=authorize(command);
       if(command.expiresAt<=now())throw new Fault('COMMAND_EXPIRED',409);
@@ -334,7 +365,6 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
       return { observedAt: at(), workers: data.workers.filter(w => allowed.has(w?.worker)).map(w => ({ worker: w.worker, ...attentionFields(w) })) };
     }
     if (command.action === 'worker.attention.update' && body.manager && !ws.some(w => w.id === body.manager)) throw new Fault('INVALID_MANAGER');
-    const jobs = () => listJobs(workersDir, { limit: 100000 });
     const reply = job => {
       if (job.fullOutput) return text(job.fullOutput, 64000);
       if (job.status === 'running') return text(readPublicConversation(job).filter(b => b.type === 'text').map(b => b.text).join('\n\n'), 64000);
@@ -364,20 +394,44 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
     const capture = (js, ms, workerId) => readState.capture(js, ms, { worker: workerId, principalId: command.principalId, canMark: roleAllows(grant.role, 'operator') && roleAllows(command.role, 'operator') });
     const history = (js, ms, workerId) => body.readHistory ? readState.captureHistory(js, ms, { worker: workerId, principalId: command.principalId, canMark: roleAllows(grant.role, 'operator') && roleAllows(command.role, 'operator') }) : null;
     if (command.action === 'read.mark') {
-      const acknowledged = readState.mark(body.tokens, { worker: worker.id, principalId: command.principalId, jobs: jobs() });
+      const jobs=await directoryJobs.forWorker(worker.id);
+      authorize(command);
+      if(command.expiresAt<=now())throw new Fault('COMMAND_EXPIRED',409);
+      const acknowledged = readState.mark(body.tokens, { worker: worker.id, principalId: command.principalId, jobs, belongs: directoryJobs.belongs });
+      if(body.compact)return {acknowledged,observedAt:at()};
       const observedAt = at();
       return { acknowledged, observedAt, worker: (await workers(true)).entries.find(w => w.id === worker.id) };
     }
     if (command.action === 'worker.detail') {
-      const allJobs = jobs().filter(j => j.worker === worker.id), allMessages = listMessages(workersDir, { worker: worker.id, includeSent: true, limit: body.readHistory ? 100000 : 100 });
-      const { jobs: js, pinned } = conversationWindow(allJobs), ms = allMessages.slice(-100);
-      if (body.readHistory || !body.preview) await warmCursors(body.readHistory ? allJobs : js);
+      const allJobs=await directoryJobs.forWorker(worker.id);
+      const scope=JSON.stringify([command.principalId,worker.id]);
+      const {talkRequests,requests,latest}=requestsFor(worker.id);
+      const window=body.page ? historyPage(scope,body.page,allJobs,talkRequests,requests)
+        : {...conversationWindow(allJobs),talkRequests:talkRequests.slice(-100),requests:requests.slice(-100)};
+      const {pinned}=window;
+      const selected=window.jobs;
+      const older=body.page && body.page!=='head';
+      const allMessages=older?[]:listMessages(workersDir,{worker:worker.id,includeSent:true,limit:body.readHistory?100000:100});
+      const ms=allMessages.slice(-100);
+      if(body.readHistory || !body.page && !body.preview)await warmCursors(body.readHistory?allJobs:selected,readWebJobReadState(workersDir),cursorFor);
       grant = authorize(command);
       if (command.expiresAt <= now()) throw new Fault('COMMAND_EXPIRED', 409);
       const historyRead = history(allJobs, allMessages, worker.id);
-      const reads = body.preview ? { jobStates: new Map(), messageStates: new Map() } : capture(js, ms, worker.id);
+      // Capture first, materialize second: a late append may be shown early
+      // but must never be included in an acknowledgement for an older body.
+      const js=selected.map(directoryJobs.materialize).filter(Boolean);
+      const reads = body.preview || body.page ? { jobStates: new Map(), messageStates: new Map() } : capture(js, ms, worker.id);
       const jobById=new Map(allJobs.map(j=>[j.id,j]));
-      return {
+      // Do not run the full directory view for one chat. Supply the same
+      // freshness watermark from this worker's indexed rows instead.
+      if(body.page){
+        for(const j of allJobs){
+          const time=j.updatedAt||j.finishedAt||j.createdAt;
+          if(time>worker.lastInteractionAt)worker.lastInteractionAt=time;
+        }
+        if(latest>worker.lastInteractionAt)worker.lastInteractionAt=latest;
+      }
+      const view={
         worker, historyRead, jobs: js.map((j, i, all) => {
           const row = { ...jobView(j), readState: reads.jobStates.get(j.id) };
           if (j.status === 'running' || j.status === 'queued') {
@@ -388,18 +442,24 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
             row.reply = text(j.fullOutput || row.publicConversation.filter(b => b.type === 'text').map(b => b.text).join('\n\n') || j.summary, 64000);
             return row;
           }
-          return { ...row, ...outputView(j, i < all.length - 10 && !pinned.has(j.id)) };
+          const short=i<all.length-10 && !pinned.has(j.id) && (!body.page || Boolean(j.summary && (!j.fullOutput || j.fullOutput.length>8000)));
+          return { ...row, ...outputView(j,short), ...(body.page ? {full:!short} : {}) };
         }),
-        talkRequests: listWebTalkRequests(workersDir, { worker: worker.id, limit: 100 }).map(r=>({...requestView(r),queueState:queueProjection(r,jobById.get(r.jobId))})),
-        requests: listWorkerTaskRequests(workersDir, { to: worker.id, limit: 100 }).map(requestView),
+        talkRequests: window.talkRequests.map(r=>({...r,queueState:queueProjection(r,jobById.get(r.jobId))})),
+        requests: window.requests,
         messages: ms.map(m => ({ ...pick(m, ['id', 'from', 'to', 'createdAt', 'read']), readState: reads.messageStates.get(m.id), content: text(m.content) })),
       };
+      if(!body.page)return view;
+      view.next=window.next;
+      if(older)return view;
+      view.headKeys=window.headKeys;
+      return delta(scope,body.base,view);
     }
     if (command.action === 'job.detail') {
-      const allJobs = jobs(), job = allJobs.find(j => j.id === body.jobId);
+      const job = await directoryJobs.find(body.jobId);
       if (!job || !ws.some(w => w.id === job.worker)) throw new Fault('JOB_NOT_FOUND', 404);
-      const workerJobs = body.readHistory ? allJobs.filter(j => j.worker === job.worker) : [];
-      if (body.readHistory) await warmCursors(workerJobs);
+      const workerJobs = body.readHistory ? await directoryJobs.forWorker(job.worker) : [];
+      if (body.readHistory) await warmCursors(workerJobs,readWebJobReadState(workersDir),cursorFor);
       grant = authorize(command);
       if (command.expiresAt <= now()) throw new Fault('COMMAND_EXPIRED', 409);
       const reads = capture([job], [], job.worker);
@@ -484,7 +544,7 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
       }
       const attachments = resolveTalkAttachmentIds(workersDir, body.attachmentIds);
       assertTalkImageBackendSupported(worker.backend || 'pi', attachments);
-      const existing = listWebTalkRequests(workersDir, { worker: worker.id, limit: 100000 }).find(r => r.idempotencyKey === executionKey);
+      const existing = attachments.length ? listWebTalkRequests(workersDir, { worker: worker.id, limit: 100000 }).find(r => r.idempotencyKey === executionKey) : null;
       if (attachments.some(a => a.requestId && a.requestId !== existing?.id)) throw new Fault('ATTACHMENT_ALREADY_BOUND', 409);
       const request = createWebTalkRequest(workersDir, { worker: worker.id, from: grant.actor, message: body.message, mode: body.mode, attachments, idempotencyKey: executionKey }, { trustedSourceDevice:sourceDevice });
       bindTalkAttachments(workersDir, attachments, { requestId: request.id });
@@ -509,6 +569,7 @@ export function createFactoryAdapter({ workersDir, stateDir, hub, allowInsecureL
   return {
     snapshot,
     execute,
+    close(){directoryJobs.close();cursorFor.flush?.();},
     getDirectorySource: () => directorySource,
     onUrgentSnapshot(fn) {
       if (typeof fn !== 'function') return () => {};
