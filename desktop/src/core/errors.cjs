@@ -72,6 +72,7 @@ const messages = Object.freeze({
   browserCdpDenied: '该 CDP 方法超出已授权标签页边界，已拒绝。',
   browserCdpNotFound: '找不到对应的 CDP 订阅。',
   loginBusy:'已有账号正在登录，请先完成当前登录。',
+  loginPageChanged:'网页已切换或还在加载，请在目标网页打开后再点「登录兼容」。',
   codexLoginChanged:'此会话绑定的 Codex 账号已变化；请恢复原登录，或另开会话。',
   codexLoginUnverified:'无法核实此 Codex 登录，未使用其他账号。',
   codexSwitchBusy:'请等当前任务和排队消息处理完再切换。',

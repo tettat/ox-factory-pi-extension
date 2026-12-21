@@ -4258,11 +4258,27 @@
       if (!state.bridgeReady || !capabilities.workspaceBrowser || !fmt.isBrowserTabId(browserId)) {
         return { ok: false, error: { code: 'unsupported', message: '当前宿主不支持浏览器控制。' } };
       }
-      if (!['back', 'forward', 'reload', 'hide', 'close', 'grant', 'revoke', 'revokeMirror', 'clearNotice'].includes(action)) {
+      if (!['back', 'forward', 'reload', 'hide', 'close', 'grant', 'revoke', 'revokeMirror', 'clearNotice', 'loginOptions'].includes(action)) {
         return { ok: false, error: { code: 'invalid', message: '不支持的浏览器操作。' } };
       }
       try {
-        const res = await bridge.workspace.browser({ id: browserId, action });
+        const request = { id: browserId, action };
+        if (action === 'loginOptions') {
+          const entry = browserTabsMap.get(browserId);
+          const stale = { ok: false, error: { code: 'loginPageChanged', message: '请先打开要登录的 HTTPS 网页。' } };
+          if (!entry?.opened || state.activeTabId !== browserId || !/^https:\/\//i.test(entry.url)) return stale;
+          request.expectedOrigin = new URL(entry.url).origin;
+          // Availability only, in the trusted shell. No challenge, credential or guest script.
+          try {
+            const supported = await Promise.race([
+              globalThis.PublicKeyCredential?.isUserVerifyingPlatformAuthenticatorAvailable?.(),
+              new Promise(resolve => setTimeout(resolve, 900))
+            ]);
+            if (typeof supported === 'boolean') request.platformAvailable = supported;
+          } catch { /* Some platforms do not expose a capability check. */ }
+          if (destroyed || state.activeTabId !== browserId || browserTabsMap.get(browserId)?.url !== entry.url) return stale;
+        }
+        const res = await bridge.workspace.browser(request);
         if (res && res.ok && (action === 'grant' || action === 'revoke' || action === 'revokeMirror' || action === 'clearNotice')) {
           const prev = browserTabsMap.get(browserId);
           if (prev) {

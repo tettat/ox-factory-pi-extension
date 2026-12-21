@@ -3968,6 +3968,7 @@
     el('browser-back-btn').disabled = !b.canBack;
     el('browser-forward-btn').disabled = !b.canForward;
     el('browser-reload-btn').disabled = !b.opened;
+    el('browser-login-btn').hidden = !b.opened || !/^https:\/\//i.test(b.url || '') || fmt.isLocalOrPrivateWebUrl(b.url);
 
     const tabSwitched = lastBrowserTabId !== b.id;
     lastBrowserTabId = b.id;
@@ -7804,6 +7805,21 @@
     if (lastSnapshot && lastSnapshot.activeBrowser) {
       void controller.controlBrowser(lastSnapshot.activeBrowser.id, 'reload');
     }
+  });
+  el('browser-login-btn').addEventListener('click', async e => {
+    const b = lastSnapshot?.activeBrowser;
+    const btn = e.currentTarget;
+    if (!e.isTrusted || !b?.opened || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await controller.controlBrowser(b.id, 'loginOptions');
+      if (!res?.ok) controller.setNotice(res?.error?.message || '未能打开登录选项。', 'warn');
+      else if (res.value?.opened === 'external') {
+        controller.setNotice('已请求打开 ' + res.value.browser + '，请在该浏览器完成登录并继续使用。');
+      } else if (res.value?.opened === 'settings') {
+        controller.setNotice('检查 Windows Hello 后，回到此页重新发起登录。');
+      }
+    } finally { btn.disabled = false; }
   });
   el('browser-url-form').addEventListener('submit', e => {
     e.preventDefault();

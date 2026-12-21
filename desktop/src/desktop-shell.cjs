@@ -208,7 +208,11 @@ function installIpc() {
     'workspace.configureFileAccess':async i=>{const r=await fileAccessHost.configureFileAccess(i);if(i?.action==='revoke'||r?.mode!=='allowed')pdfHost?.closeAll();return r;},
     'workspace.pdf':i=>pdfHost?.handle(i),
     'workspace.restoreLayout':()=>layout.load(),
-    'workspace.browser':i=>browsers.action(i),
+    // Native login choices are exclusive to the trusted shell, not the
+    // browser action router shared by agents and phone mirrors.
+    'workspace.browser':i=>i?.action==='loginOptions'
+      ? require('./workspace/login-compat.cjs').showLoginOptions(browsers,i)
+      : browsers.action(i),
     'service.status':()=>manager?manager.status():business('service.status'),
     'service.start':()=>manager?manager.start():{started:false},
     'service.recover':()=>recover(),

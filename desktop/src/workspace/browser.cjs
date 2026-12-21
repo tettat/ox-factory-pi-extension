@@ -3,6 +3,7 @@ const {uuid,fail}=require('../core/errors.cjs'),fs=require('node:fs'),net=requir
 const {BrowserAgent}=require('./browser-agent.cjs');
 const {DebuggerMux}=require('./debugger-mux.cjs');
 const {BrowserMirror}=require('./browser-mirror.cjs');
+const {rememberSite}=require('./login-compat.cjs');
 const configuredSessions=new WeakSet();
 const wcRegistry=new WeakMap();
 const MIME_EXT=Object.freeze({
@@ -445,6 +446,7 @@ class Browsers{
         const origin=targetOrigin(i.url);
         v=new WebContentsView({webPreferences:{session:this.setup(origin),preload:path.join(__dirname,'browser-webgl-preload.cjs'),backgroundThrottling:false,nodeIntegration:false,nodeIntegrationInSubFrames:false,contextIsolation:true,sandbox:true,webSecurity:true,webviewTag:false,allowRunningInsecureContent:false,devTools:false,enableWebSQL:false,safeDialogs:true}});
         v.localOrigin=origin;
+        rememberSite(v,i.url,true);
         this.tabs.set(id,v);const wc=v.webContents;
         wcRegistry.set(wc,{browser:this,origin,id});
         wc.setWindowOpenHandler(({url,disposition,referrer})=>{
@@ -487,7 +489,7 @@ class Browsers{
             this.mirror.onTabNavigation(this,id,wc,navUrl);
           }
         });
-        wc.on('did-navigate',(_e,url)=>{const navUrl=typeof url==='string'?url:wc.getURL();this.agent.onNavigation(id,wc,navUrl);this.mirror.onTabNavigation(this,id,wc,navUrl,false);this.send(id);});
+        wc.on('did-navigate',(_e,url)=>{const navUrl=typeof url==='string'?url:wc.getURL();rememberSite(v,navUrl);this.agent.onNavigation(id,wc,navUrl);this.mirror.onTabNavigation(this,id,wc,navUrl,false);this.send(id);});
         wc.on('did-navigate-in-page',(_e,url)=>{const navUrl=typeof url==='string'?url:wc.getURL();this.agent.onNavigation(id,wc,navUrl);this.mirror.onTabNavigation(this,id,wc,navUrl,true);this.send(id);});
         for(const ev of ['page-title-updated','did-finish-load'])wc.on(ev,()=>this.send(id));
         wc.on('did-fail-load',(_e,code,_desc,_url,main)=>{if(main&&code!==-3)this.send(id,'此网页未能打开');});
@@ -504,7 +506,7 @@ class Browsers{
       else if(action==='revoke'){const res=this.agent.revoke(id,v.webContents,'',{pauseSelfClaim:true});this.send(id);return res;}
       else if(action==='revokeMirror'){void this.mirror.revokeForTab(this,id,'desktop_revoked');return {id,revoked:true};}
       else if(action==='clearNotice'){this.agent.clearNotice(id);this.send(id);return {id};}
-      else if(action==='navigate'){if(!openableUrl(i.url))fail('denied');this.agent.onNavigation(id,v.webContents,i.url);this.mirror.onTabNavigation(this,id,v.webContents,i.url);this.send(id);void v.webContents.loadURL(i.url).catch(()=>this.send(id,'此网页未能打开'));}
+      else if(action==='navigate'){if(!openableUrl(i.url))fail('denied');rememberSite(v,i.url,true);this.agent.onNavigation(id,v.webContents,i.url);this.mirror.onTabNavigation(this,id,v.webContents,i.url);this.send(id);void v.webContents.loadURL(i.url).catch(()=>this.send(id,'此网页未能打开'));}
       else if(action==='reload')v.webContents.reload();
       else if(action==='back'&&v.webContents.navigationHistory.canGoBack())v.webContents.navigationHistory.goBack();
       else if(action==='forward'&&v.webContents.navigationHistory.canGoForward())v.webContents.navigationHistory.goForward();

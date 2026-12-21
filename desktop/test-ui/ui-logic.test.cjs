@@ -1107,6 +1107,9 @@ test('workspace browser, read-only files, controlled plugins (enabled-only), ded
   for (const fn of browserSubs) fn({ id: bId, url: 'https://example.com/next', title: '示例网页', canBack: true, canForward: false });
   assert.equal(ctrl.getSnapshot().activeTab.title, '示例网页');
   assert.equal(ctrl.getSnapshot().activeBrowser.canBack, true);
+  const login = await ctrl.controlBrowser(bId, 'loginOptions');
+  assert.equal(login.ok, true);
+  assert.deepEqual(browserCalls.at(-1), { id: bId, action: 'loginOptions', expectedOrigin: 'https://example.com' });
   await ctrl.syncBrowserBounds(bId, { x: 268.4, y: 84.2, width: 730.6, height: 640.1 });
   assert.deepEqual(browserCalls.at(-1), { id: bId, action: 'show', bounds: { x: 268, y: 84, width: 731, height: 640 } });
   await ctrl.controlBrowser(bId, 'hide');

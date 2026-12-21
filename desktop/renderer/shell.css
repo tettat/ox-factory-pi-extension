@@ -3674,6 +3674,22 @@ kbd {
 }
 
 /* Isolated Browser View */
+.browser-view { container-type: inline-size; }
+
+#browser-login-btn:not([hidden]) {
+  display: inline-flex;
+  white-space: nowrap;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+}
+
+@container (max-width: 640px) {
+  #browser-login-btn span { display: none; }
+  #browser-login-btn { padding-inline: 6px; }
+}
+
 .browser-toolbar {
   flex: 0 0 auto;
   display: flex;
