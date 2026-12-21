@@ -288,9 +288,44 @@
     return { model: cleanModel, source, sourceLabel, text };
   }
 
+  const MANUAL_UNREAD_STORAGE_KEY = 'oxdesk-library-manual-unread-v1';
+
   function normalizeUnreadCount(raw) {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0;
     return Math.trunc(raw);
+  }
+
+  function computeEffectiveUnreadCount(realUnread, manualUnread) {
+    const real = normalizeUnreadCount(realUnread);
+    return manualUnread ? Math.max(real, 1) : real;
+  }
+
+  function normalizeManualUnreadMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    const src = (raw.v === 1 && raw.bySource && typeof raw.bySource === 'object' && !Array.isArray(raw.bySource))
+      ? raw.bySource
+      : raw;
+    let sourceCount = 0;
+    for (const [rawKey, rawList] of Object.entries(src)) {
+      if (sourceCount >= 64) break;
+      const sourceKey = typeof rawKey === 'string' ? rawKey.trim().slice(0, 200) : '';
+      if (!sourceKey || !Array.isArray(rawList)) continue;
+      const seen = new Set();
+      const ids = [];
+      for (const rawId of rawList) {
+        if (ids.length >= 500) break;
+        const empId = typeof rawId === 'string' ? rawId.trim().slice(0, 200) : '';
+        if (!empId || seen.has(empId)) continue;
+        seen.add(empId);
+        ids.push(empId);
+      }
+      if (ids.length > 0) {
+        out[sourceKey] = ids;
+        sourceCount++;
+      }
+    }
+    return out;
   }
 
   function formatUnreadBadge(count) {
@@ -3090,7 +3125,10 @@
     normalizeEmployeePreview,
     formatEmployeeListSubline,
     formatEmployeeModelMeta,
+    MANUAL_UNREAD_STORAGE_KEY,
     normalizeUnreadCount,
+    computeEffectiveUnreadCount,
+    normalizeManualUnreadMap,
     formatUnreadBadge,
     formatRelativeTime,
     formatClockTime,

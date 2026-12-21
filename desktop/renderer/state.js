@@ -306,6 +306,29 @@
       try { storage.setItem(fmt.TALK_MODE_STORAGE_KEY, mode); } catch { /* ignore */ }
     }
     let preferredTalkMode = readInitialTalkMode(); // 'queue' | 'steer'
+    const manualUnreadBySource = new Map(); // sourceKey -> Set<employeeId>
+    function loadPersistedManualUnread() {
+      if (!storage || typeof storage.getItem !== 'function') return;
+      try {
+        const raw = storage.getItem(fmt.MANUAL_UNREAD_STORAGE_KEY);
+        if (!raw) return;
+        const parsed = fmt.normalizeManualUnreadMap(JSON.parse(raw));
+        for (const [sourceKey, ids] of Object.entries(parsed)) {
+          if (ids.length > 0) manualUnreadBySource.set(sourceKey, new Set(ids));
+        }
+      } catch { /* ignore corrupt storage */ }
+    }
+    function persistManualUnread() {
+      if (!storage || typeof storage.setItem !== 'function') return;
+      const bySource = {};
+      for (const [sourceKey, set] of manualUnreadBySource.entries()) {
+        if (set && set.size > 0) bySource[sourceKey] = Array.from(set);
+      }
+      try {
+        storage.setItem(fmt.MANUAL_UNREAD_STORAGE_KEY, JSON.stringify({ v: 1, bySource }));
+      } catch { /* ignore */ }
+    }
+    loadPersistedManualUnread();
     function readInitialUsageUnitMode() {
       return 'compact';
     }
@@ -431,6 +454,7 @@
 
       librarySource: { connected: false, label: '' },
       libraryQuery: '',
+      libraryUnreadOnly: false,
       libraryItems: [],
       libraryNext: null,
       libraryLoading: false,
@@ -1178,8 +1202,51 @@
         ? [...state.turns, optTurn]
         : state.turns;
 
+      const activeManualSourceKey = resolveManualUnreadSourceKey();
+      const manualUnreadSet = activeManualSourceKey
+        ? (manualUnreadBySource.get(activeManualSourceKey) || new Set())
+        : new Set();
+      const decorateLibraryItem = item => {
+        if (!item || typeof item !== 'object') return item;
+        const manualUnread = Boolean(item.id && manualUnreadSet.has(item.id));
+        const effectiveUnreadCount = fmt.computeEffectiveUnreadCount(item.humanUnreadCount, manualUnread);
+        return { ...item, manualUnread, effectiveUnreadCount };
+      };
+      const decoratedLibraryItems = state.libraryItems.map(decorateLibraryItem);
+      const libraryVisibleItems = state.libraryUnreadOnly
+        ? decoratedLibraryItems.filter(item => item && item.effectiveUnreadCount > 0)
+        : decoratedLibraryItems;
+      const allKnownLibraryById = new Map();
+      for (const item of libraryDirectoryCache.values()) if (item && item.id) allKnownLibraryById.set(item.id, item);
+      for (const item of libraryBaseList) if (item && item.id) allKnownLibraryById.set(item.id, item);
+      for (const item of libraryItemMap.values()) if (item && item.id) allKnownLibraryById.set(item.id, item);
+      for (const item of state.libraryItems) if (item && item.id) allKnownLibraryById.set(item.id, item);
+      let libraryTotalUnreadCount = 0;
+      let libraryUnreadEmployeeCount = 0;
+      for (const [empId, item] of allKnownLibraryById.entries()) {
+        const eff = fmt.computeEffectiveUnreadCount(item.humanUnreadCount, manualUnreadSet.has(empId));
+        if (eff > 0) {
+          libraryTotalUnreadCount += eff;
+          libraryUnreadEmployeeCount++;
+        }
+      }
+      if (state.libraryNext) {
+        for (const empId of manualUnreadSet) {
+          if (!allKnownLibraryById.has(empId)) {
+            libraryTotalUnreadCount += 1;
+            libraryUnreadEmployeeCount++;
+          }
+        }
+      }
+
       return {
         ...state,
+        libraryItems: decoratedLibraryItems,
+        libraryVisibleItems,
+        libraryManualUnreadIds: new Set(manualUnreadSet),
+        libraryTotalUnreadCount,
+        libraryUnreadEmployeeCount,
+        activeLibrarySession: state.activeLibrarySession ? decorateLibraryItem(state.activeLibrarySession) : null,
         turns: visibleTurns,
         view,
         activeTab: tab,
@@ -1488,7 +1555,7 @@
       return spec;
     }
 
-    async function activateTab(tabId) {
+    async function activateTab(tabId, { userInitiated = true } = {}) {
       const target = state.tabs.find(t => t.id === tabId);
       if (!target) return;
       state.activeTabId = target.id;
@@ -1497,7 +1564,7 @@
         return;
       }
       if (target.kind === 'library') {
-        await selectLibrarySession(target.libraryId);
+        await selectLibrarySession(target.libraryId, { clearManualUnread: userInitiated });
         return;
       }
       if (target.kind === 'browser') {
@@ -2783,6 +2850,37 @@
       return extractLibrarySourceId(state.librarySource);
     }
 
+    function resolveManualUnreadSourceKey(item = null) {
+      const sid = currentLibrarySourceId() || extractLibrarySourceId(item) || extractLibrarySourceId(state.activeLibrarySession);
+      if (sid) return sid;
+      if (state.librarySource && state.librarySource.connected && typeof state.librarySource.label === 'string' && state.librarySource.label.trim()) {
+        return 'label:' + state.librarySource.label.trim();
+      }
+      return '';
+    }
+
+    function isLibraryManuallyUnread(sourceKey, id) {
+      return Boolean(sourceKey && id && manualUnreadBySource.get(sourceKey)?.has(id));
+    }
+
+    function setManualUnreadState(sourceKey, id, unread) {
+      if (!sourceKey || !id) return false;
+      const existing = manualUnreadBySource.get(sourceKey);
+      if (unread) {
+        if (existing && existing.has(id)) return false;
+        const next = existing || new Set();
+        next.add(id);
+        manualUnreadBySource.set(sourceKey, next);
+        persistManualUnread();
+        return true;
+      }
+      if (!existing || !existing.has(id)) return false;
+      existing.delete(id);
+      if (existing.size === 0) manualUnreadBySource.delete(sourceKey);
+      persistManualUnread();
+      return true;
+    }
+
     function librarySourceSignature(src) {
       if (!src || typeof src !== 'object') return '0::';
       return (src.connected ? '1' : '0') + ':' + extractLibrarySourceId(src) + ':' + String(src.label || '');
@@ -2924,6 +3022,7 @@
       state.libraryItems = [];
       state.libraryNext = null;
       state.librarySearchPending = false;
+      state.libraryUnreadOnly = false;
     }
 
     async function maybeMarkActiveLibraryRead() {
@@ -2938,6 +3037,8 @@
         ? state.activeLibrarySession
         : null;
       const item = libraryItemMap.get(id) || null;
+      const manualSourceKey = resolveManualUnreadSourceKey(sess || item);
+      if (isLibraryManuallyUnread(manualSourceKey, id)) return null;
       const sourceId = currentLibrarySourceId() || extractLibrarySourceId(sess) || extractLibrarySourceId(item);
       if (!sourceId) return null;
 
@@ -3607,9 +3708,13 @@
       await Promise.all(tasks);
     }
 
-    async function selectLibrarySession(id) {
+    async function selectLibrarySession(id, { clearManualUnread = true } = {}) {
       if (!id || !capabilities.library) return;
       const known = libraryItemMap.get(id);
+      if (clearManualUnread !== false) {
+        const manualSourceKey = resolveManualUnreadSourceKey(known);
+        setManualUnreadState(manualSourceKey, id, false);
+      }
       const tabKey = makeTabKey('library', id);
       ensureTab({
         id: tabKey,
@@ -3649,6 +3754,62 @@
         jobs.push(loadLibraryAssignedTasks(id, { silent: true }));
       }
       await Promise.all(jobs);
+    }
+
+    function markLibraryUnread(id) {
+      if (!state.bridgeReady || !capabilities.library || typeof id !== 'string' || !id.trim()) {
+        return { ok: false, error: { code: 'invalid', message: '无法标为未读。' } };
+      }
+      const empId = id.trim();
+      const item = libraryItemMap.get(empId) || libraryDirectoryCache.get(empId) || state.libraryItems.find(x => x && x.id === empId) || null;
+      const sourceKey = resolveManualUnreadSourceKey(item);
+      if (!sourceKey) {
+        return { ok: false, error: { code: 'invalid', message: '当前未连接工厂目录。' } };
+      }
+      setManualUnreadState(sourceKey, empId, true);
+      emit({ type: 'library-manual-unread', id: empId, unread: true });
+      return { ok: true, value: { id: empId, sourceId: sourceKey, manualUnread: true } };
+    }
+
+    async function markLibraryRead(id) {
+      if (!state.bridgeReady || !capabilities.library || typeof id !== 'string' || !id.trim()) {
+        return { ok: false, error: { code: 'invalid', message: '无法标为已读。' } };
+      }
+      const empId = id.trim();
+      const item = libraryItemMap.get(empId) || libraryDirectoryCache.get(empId) || state.libraryItems.find(x => x && x.id === empId) || null;
+      const sess = (state.activeLibrarySession && state.activeLibrarySession.id === empId) ? state.activeLibrarySession : null;
+      const sourceKey = resolveManualUnreadSourceKey(sess || item);
+      setManualUnreadState(sourceKey, empId, false);
+      emit({ type: 'library-manual-unread', id: empId, unread: false });
+
+      if (capabilities.libraryMarkRead) {
+        const sourceId = currentLibrarySourceId() || extractLibrarySourceId(sess) || extractLibrarySourceId(item);
+        const rawLastUnread = (sess && 'lastUnreadAt' in sess)
+          ? sess.lastUnreadAt
+          : (item && 'lastUnreadAt' in item ? item.lastUnreadAt : null);
+        const lastUnreadAt = fmt.normalizeTimestampMs(rawLastUnread);
+        const realUnread = fmt.normalizeUnreadCount((sess && typeof sess.humanUnreadCount === 'number') ? sess.humanUnreadCount : (item && item.humanUnreadCount));
+        if (sourceId && lastUnreadAt !== null && realUnread > 0) {
+          const wmKey = sourceId + '\0' + empId;
+          const epoch = librarySourceEpoch;
+          try {
+            const res = await bridge.library.markRead({ sourceId, id: empId, lastUnreadAt });
+            if (!destroyed && epoch === librarySourceEpoch && res && res.ok) {
+              libraryMarkedReadWatermark.set(wmKey, Math.max(libraryMarkedReadWatermark.get(wmKey) || 0, lastUnreadAt));
+              applyLibraryUnreadCleared(sourceId, empId, lastUnreadAt);
+              emit({ type: 'library-read', id: empId });
+            }
+          } catch { /* keep local manual unread cleared */ }
+        }
+      }
+      return { ok: true, value: { id: empId, sourceId: sourceKey, manualUnread: false } };
+    }
+
+    function setLibraryUnreadOnly(unreadOnly) {
+      const next = Boolean(unreadOnly);
+      if (state.libraryUnreadOnly === next) return;
+      state.libraryUnreadOnly = next;
+      emit({ type: 'library-filter' });
     }
 
     function setLibraryDraft(id, text) {
@@ -8602,7 +8763,7 @@
       }
     }
 
-    async function applyRoute(route) {
+    async function applyRoute(route, { userInitiated = true } = {}) {
       if (!route || route.kind === 'workbench') {
         openWorkbench();
         return;
@@ -8646,7 +8807,7 @@
         return;
       }
       if (route.kind === 'library' && route.id && capabilities.library) {
-        await selectLibrarySession(route.id);
+        await selectLibrarySession(route.id, { clearManualUnread: Boolean(userInitiated) });
       }
     }
 
@@ -8984,9 +9145,9 @@
         if (initialRoute && initialRoute.kind !== 'workbench') {
           lastRememberedLayoutSig = JSON.stringify(buildLayoutPayload());
           layoutReady = true;
-          await applyRoute(initialRoute);
+          await applyRoute(initialRoute, { userInitiated: false });
         } else {
-          await activateTab(targetActiveId);
+          await activateTab(targetActiveId, { userInitiated: false });
           if (destroyed) return;
           const postSig = JSON.stringify(buildLayoutPayload());
           const changedDuringActivate = state.activeTabId !== targetActiveId;
@@ -9006,7 +9167,7 @@
       layoutReady = true;
 
       if (initialRoute && initialRoute.kind !== 'workbench') {
-        await applyRoute(initialRoute);
+        await applyRoute(initialRoute, { userInitiated: false });
       } else {
         emit({ type: 'ready' });
       }
@@ -9120,6 +9281,9 @@
       closeLibraryAssignedTask,
       refreshActiveLibrary,
       selectLibrarySession,
+      markLibraryUnread,
+      markLibraryRead,
+      setLibraryUnreadOnly,
       setLibraryDraft,
       stageLibraryImages,
       removeLibraryImage,

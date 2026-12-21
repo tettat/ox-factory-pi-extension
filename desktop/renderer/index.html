@@ -96,6 +96,7 @@
         <button id="nav-tab-library" type="button" role="tab" class="switcher-btn" aria-selected="false" aria-controls="sidebar-panel-library">
           <span>员工</span>
           <span id="library-count" class="switcher-count" hidden>0</span>
+          <span id="library-unread-badge" class="unread-badge switcher-unread-badge" hidden></span>
         </button>
       </div>
 
@@ -167,6 +168,7 @@
           <div class="library-search-wrap">
             <label for="library-search-input" class="sr-only">搜索员工</label>
             <input id="library-search-input" type="search" class="search-input" placeholder="搜索员工…" autocomplete="off">
+            <button id="library-unread-filter-btn" type="button" class="library-unread-filter-btn" aria-pressed="false" title="仅显示有未读或手动提醒的员工" hidden>未读</button>
           </div>
 
           <div class="sidebar-scroll" id="library-scroll">
@@ -186,6 +188,7 @@
               <p class="empty-title" id="library-empty-title">暂无员工记录</p>
               <p class="empty-desc" id="library-empty-desc">服务离线时仍可浏览已有历史。</p>
               <button id="library-empty-choose-btn" type="button" class="ghost-btn compact-btn empty-action-btn" hidden>选择目录</button>
+              <button id="library-empty-show-all-btn" type="button" class="ghost-btn compact-btn empty-action-btn" hidden>显示全部员工</button>
             </div>
 
             <div id="library-more-wrap" class="list-more-wrap" hidden>
