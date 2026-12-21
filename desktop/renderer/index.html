@@ -832,6 +832,12 @@
               <input id="browser-url-input" type="text" class="browser-url-input" placeholder="输入网址、localhost:端口 或本地路径" autocomplete="off" spellcheck="false">
               <button id="browser-go-btn" type="submit" class="ghost-btn compact-btn">前往</button>
             </form>
+            <button id="browser-login-btn" type="button" class="ghost-btn compact-btn" aria-label="登录兼容" title="通行密钥、手机验证或改用外部浏览器登录" hidden>
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+                <circle cx="6" cy="9" r="4"/><path d="M10 9h8m-2 0v4m-3-4v2"/>
+              </svg>
+              <span>登录兼容</span>
+            </button>
             <button id="browser-mirror-btn" type="button" class="ghost-btn compact-btn browser-agent-btn" data-granted="true" title="手机正在远程控制当前标签页，点击立即断开并恢复视口" hidden>
               <span class="browser-agent-dot" aria-hidden="true"></span>
               <span id="browser-mirror-btn-label">手机控制中 · 断开</span>
