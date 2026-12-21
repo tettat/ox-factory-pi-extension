@@ -1,6 +1,7 @@
+import { journalView } from './journal-view.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { BudgetCache } from './budget-cache.mjs';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, openSync, closeSync, readSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, statSync, openSync, closeSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 function nowIso() {
@@ -14,22 +15,6 @@ export function webJobReadFile(workersDir) {
 function appendJsonl(file, entry) {
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, `${JSON.stringify(entry)}\n`, "utf8");
-}
-
-function readJsonl(file) {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
 }
 
 const NON_NOTIFY_EVENT_TYPES = new Set([
@@ -54,8 +39,8 @@ export function jobEventCursor(job) {
   if (!job?.eventFile || !existsSync(job.eventFile)) return fallback;
   let stat; try { stat = statSync(job.eventFile); } catch { return fallback; }
   let state = jobEventCursorCache.get(job.eventFile);
-  if (state && state.size === stat.size && state.mtimeMs === stat.mtimeMs) return state.cursor;
-  if (!state || state.ino !== stat.ino || stat.size < state.byte || (stat.size === state.size && stat.mtimeMs !== state.mtimeMs))
+  if (state && state.ino === stat.ino && state.size === stat.size && state.mtimeMs === stat.mtimeMs && state.ctimeMs === stat.ctimeMs) return state.cursor;
+  if (!state || state.ino !== stat.ino || stat.size < state.byte || stat.size === state.size)
     state = { ino: stat.ino, byte: 0, eventOffset: 0, lastEventAt: null };
   const consume = (line, target) => {
     try { const event = JSON.parse(line); if (isNotifiableJobEvent(event)) { target.eventOffset++; target.lastEventAt = event.time || target.lastEventAt; } } catch {}
@@ -77,21 +62,20 @@ export function jobEventCursor(job) {
   // A valid non-LF legacy tail is an overlay, not a committed checkpoint.
   const overlay = { eventOffset: state.eventOffset, lastEventAt: state.lastEventAt };
   if (pending.trim()) consume(pending,overlay);
-  state.size = stat.size; state.mtimeMs = stat.mtimeMs;
+  state.size = stat.size; state.mtimeMs = stat.mtimeMs; state.ctimeMs = stat.ctimeMs;
   state.cursor = { eventOffset: overlay.eventOffset, lastEventAt: overlay.lastEventAt || fallback.lastEventAt };
   jobEventCursorCache.set(job.eventFile,state); return state.cursor;
 }
 
+const latestReads = journalView(() => new Map(), (state, event) => {
+  if (event.type !== "read" || !event.jobId) return;
+  const previous = state.get(event.jobId);
+  if (!previous || Number(event.eventOffset || 0) >= Number(previous.eventOffset || 0)) state.set(event.jobId, event);
+});
+
 export function readWebJobReadState(workersDir) {
-  const state = new Map();
-  for (const event of readJsonl(webJobReadFile(workersDir))) {
-    if (event.type !== "read" || !event.jobId) continue;
-    const previous = state.get(event.jobId);
-    if (!previous || Number(event.eventOffset || 0) >= Number(previous.eventOffset || 0)) {
-      state.set(event.jobId, event);
-    }
-  }
-  return state;
+  // Callers may advance their own copy while marking a snapshot read.
+  return structuredClone(latestReads(webJobReadFile(workersDir)));
 }
 
 export function markWebJobRead(workersDir, job, { readBy = "web" } = {}) {
@@ -112,8 +96,8 @@ export function markJobSnapshotRead(workersDir, job, cursor, { readBy = "web", r
   return event;
 }
 
-export function buildWorkerJobUnreadSummary(workersDir, jobs = []) {
-  const reads = readWebJobReadState(workersDir);
+export function buildWorkerJobUnreadSummary(workersDir, jobs = [], cursorFor = jobEventCursor) {
+  const reads = latestReads(webJobReadFile(workersDir));
   const byWorker = new Map();
   const byJob = new Map();
 
@@ -145,7 +129,7 @@ export function buildWorkerJobUnreadSummary(workersDir, jobs = []) {
           eventOffset: Number(read.eventOffset || 0),
           lastEventAt: read.lastEventAt || job.updatedAt || job.createdAt || null,
         }
-      : jobEventCursor(job);
+      : cursorFor(job);
     const readOffset = Number(read?.eventOffset || 0);
     const unreadEvents = Math.max(0, Number(cursor.eventOffset || 0) - readOffset);
     const unread = unreadEvents > 0;

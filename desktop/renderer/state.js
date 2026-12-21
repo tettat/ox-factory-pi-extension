@@ -4105,6 +4105,56 @@
       }
       lastBrowserOpenSeq++;
       const browserId = fmt.isBrowserTabId(id) ? id : ('browser:' + randomUUID());
+      const hasUrl = typeof url === 'string' && url.trim().length > 0;
+      const isNewTab = !browserTabsMap.has(browserId) && !state.tabs.some(t => t.id === browserId);
+
+      if (isNewTab && hasUrl) {
+        const check = fmt.normalizeBrowserUrl(url);
+        if (!check.ok) {
+          return { ok: false, error: { code: 'invalid', message: check.error } };
+        }
+        try {
+          const res = await bridge.workspace.browser({ id: browserId, action: 'open', url: check.url });
+          if (destroyed) return { ok: false, error: { code: 'interrupted', message: '页面已关闭。' } };
+          if (!res || !res.ok) {
+            browserTabsMap.delete(browserId);
+            const err = (res && res.error) || { code: 'internal', message: '打开网页失败。' };
+            return { ok: false, error: err };
+          }
+          const early = browserTabsMap.get(browserId);
+          const nextEntry = {
+            id: browserId,
+            url: (early && early.url) || check.url,
+            title: (early && early.title) || '浏览器',
+            canBack: Boolean(early && early.canBack),
+            canForward: Boolean(early && early.canForward),
+            error: (early && early.error) || '',
+            opened: true,
+            ...(early && early.agentGranted !== undefined ? { agentGranted: early.agentGranted } : {}),
+            ...(early && early.agentOrigin !== undefined ? { agentOrigin: early.agentOrigin } : {}),
+            ...(early && early.agentHandoffReason !== undefined ? { agentHandoffReason: early.agentHandoffReason } : {}),
+            ...(early && early.mirrorActive !== undefined ? { mirrorActive: early.mirrorActive } : {}),
+            ...(early && early.mirrorPrincipal !== undefined ? { mirrorPrincipal: early.mirrorPrincipal } : {}),
+            ...(early && early.mirrorMode !== undefined ? { mirrorMode: early.mirrorMode } : {}),
+            ...(early && early.mirrorEmulated !== undefined ? { mirrorEmulated: early.mirrorEmulated } : {})
+          };
+          browserTabsMap.set(browserId, nextEntry);
+          ensureTab({
+            id: browserId,
+            kind: 'browser',
+            browserId,
+            title: nextEntry.title || '浏览器'
+          });
+          state.activeTabId = browserId;
+          emit({ type: 'route' });
+          return res;
+        } catch {
+          if (destroyed) return { ok: false, error: { code: 'interrupted', message: '页面已关闭。' } };
+          browserTabsMap.delete(browserId);
+          return { ok: false, error: { code: 'internal', message: '打开网页时与桌面宿主通信失败。' } };
+        }
+      }
+
       if (!browserTabsMap.has(browserId)) {
         browserTabsMap.set(browserId, {
           id: browserId,
@@ -4125,7 +4175,7 @@
       state.activeTabId = browserId;
       emit({ type: 'route' });
 
-      if (typeof url === 'string' && url.trim()) {
+      if (hasUrl) {
         return navigateBrowser(browserId, url);
       }
       return { ok: true, value: { id: browserId } };
@@ -4176,8 +4226,9 @@
         emit({ type: 'browser-update', browserId });
         return { ok: false, error: { code: 'invalid', message: check.error } };
       }
-      const action = entry.opened ? 'navigate' : 'open';
-      browserTabsMap.set(browserId, { ...entry, url: check.url, error: '', opened: true });
+      const wasOpened = Boolean(entry.opened);
+      const action = wasOpened ? 'navigate' : 'open';
+      browserTabsMap.set(browserId, { ...entry, url: check.url, error: '', opened: wasOpened });
       emit({ type: 'browser-update', browserId });
       try {
         const res = await bridge.workspace.browser({ id: browserId, action, url: check.url });
@@ -4185,16 +4236,19 @@
         if (!res || !res.ok) {
           const err = (res && res.error) || { code: 'internal', message: '打开网页失败。' };
           const cur = browserTabsMap.get(browserId) || entry;
-          browserTabsMap.set(browserId, { ...cur, error: err.message });
+          browserTabsMap.set(browserId, { ...cur, opened: wasOpened, error: err.message });
           emit({ type: 'browser-update', browserId });
           return { ok: false, error: err };
         }
+        const cur = browserTabsMap.get(browserId) || entry;
+        browserTabsMap.set(browserId, { ...cur, url: cur.url || check.url, opened: true, error: '' });
+        emit({ type: 'browser-update', browserId });
         return res;
       } catch {
         if (destroyed) return { ok: false, error: { code: 'interrupted', message: '页面已关闭。' } };
         const err = { code: 'internal', message: '打开网页时与桌面宿主通信失败。' };
         const cur = browserTabsMap.get(browserId) || entry;
-        browserTabsMap.set(browserId, { ...cur, error: err.message });
+        browserTabsMap.set(browserId, { ...cur, opened: wasOpened, error: err.message });
         emit({ type: 'browser-update', browserId });
         return { ok: false, error: err };
       }
@@ -5233,7 +5287,11 @@
         if (kind === 'web') {
           const safeHref = fmt.safeMarkdownHref(cleanTarget);
           if (safeHref && capabilities.workspaceBrowser) {
-            return openBrowserTab({ url: safeHref });
+            const br = await openBrowserTab({ url: safeHref });
+            if (!destroyed && br && !br.ok && br.error && br.error.message) {
+              setNotice(br.error.message, 'warn');
+            }
+            return br;
           }
         }
         return { ok: false, error: { code: 'unsupported', message: '当前宿主不支持打开该类型链接。' } };
@@ -5264,7 +5322,11 @@
           if ((err.code === 'unsupported' || err.code === 'not_found') && kind === 'web') {
             const safeHref = fmt.safeMarkdownHref(cleanTarget);
             if (safeHref && capabilities.workspaceBrowser) {
-              return openBrowserTab({ url: safeHref });
+              const br = await openBrowserTab({ url: safeHref });
+              if (!destroyed && br && !br.ok && br.error && br.error.message) {
+                setNotice(br.error.message, 'warn');
+              }
+              return br;
             }
           }
           setNotice(err.message, 'warn');
@@ -5275,7 +5337,11 @@
         if (val.opened === 'browser' && lastBrowserOpenSeq === browserSeqBefore && kind === 'web') {
           const safeHref = fmt.safeMarkdownHref(cleanTarget);
           if (safeHref && capabilities.workspaceBrowser) {
-            await openBrowserTab({ url: safeHref });
+            const br = await openBrowserTab({ url: safeHref });
+            if (!destroyed && br && !br.ok && br.error && br.error.message) {
+              setNotice(br.error.message, 'warn');
+            }
+            if (!br || !br.ok) return br;
           }
         } else if (val.opened === 'files' && lastFilesRevealSeq === revealSeqBefore && rootId && state.filesRoot && state.filesRoot.rootId === rootId) {
           // Host confirmed in-app files open without firing files.reveal; preview directly (never re-enter links.open)
@@ -5606,7 +5672,11 @@
           projectAppsStatusMap.set(projectId, { ...prev, [appId]: res.value.app });
           emit({ type: 'projects-apps', projectId });
           if (res.value.app.status === 'running' && res.value.app.url) {
-            void openBrowserTab({ url: res.value.app.url });
+            void openBrowserTab({ url: res.value.app.url }).then(br => {
+              if (!destroyed && br && !br.ok && br.error && br.error.message) {
+                setNotice(br.error.message, 'warn');
+              }
+            });
           }
           return res;
         }
@@ -5649,9 +5719,13 @@
       }
     }
 
-    function openProjectAppUrl(url) {
+    async function openProjectAppUrl(url) {
       if (typeof url !== 'string' || !url.trim()) return null;
-      return openBrowserTab({ url: url.trim() });
+      const br = await openBrowserTab({ url: url.trim() });
+      if (!destroyed && br && !br.ok && br.error && br.error.message) {
+        setNotice(br.error.message, 'warn');
+      }
+      return br;
     }
 
     async function loadApprovalRules() {
@@ -6682,7 +6756,8 @@
         return { ok: true, value: { id: browserId } };
       }
 
-      const action = (prev && prev.opened) ? (prev.url === webUrl ? 'reload' : 'navigate') : 'open';
+      const wasOpened = Boolean(prev && prev.opened);
+      const action = wasOpened ? (prev.url === webUrl ? 'reload' : 'navigate') : 'open';
       const nextEntry = {
         browserId,
         pluginId: plugin.id,
@@ -6692,7 +6767,7 @@
         canBack: prev ? Boolean(prev.canBack) : false,
         canForward: prev ? Boolean(prev.canForward) : false,
         error: '',
-        opened: true
+        opened: wasOpened
       };
       pluginWebTabsMap.set(tab.id, nextEntry);
       browserTabsMap.set(browserId, {
@@ -6702,7 +6777,7 @@
         canBack: nextEntry.canBack,
         canForward: nextEntry.canForward,
         error: '',
-        opened: true
+        opened: wasOpened
       });
       emit({ type: 'plugin-web', tabId: tab.id, browserId });
 
@@ -6715,16 +6790,25 @@
         if (!res || !res.ok) {
           const err = (res && res.error) || { code: 'internal', message: '无法打开插件网页。' };
           const cur = pluginWebTabsMap.get(tab.id) || nextEntry;
-          pluginWebTabsMap.set(tab.id, { ...cur, error: err.message });
+          pluginWebTabsMap.set(tab.id, { ...cur, opened: wasOpened, error: err.message });
+          const curBrowser = browserTabsMap.get(browserId);
+          if (curBrowser) browserTabsMap.set(browserId, { ...curBrowser, opened: wasOpened, error: err.message });
           emit({ type: 'plugin-web', tabId: tab.id, browserId });
           return { ok: false, error: err };
         }
+        const cur = pluginWebTabsMap.get(tab.id) || nextEntry;
+        pluginWebTabsMap.set(tab.id, { ...cur, opened: true, error: '' });
+        const curBrowser = browserTabsMap.get(browserId);
+        if (curBrowser) browserTabsMap.set(browserId, { ...curBrowser, opened: true, error: '' });
+        emit({ type: 'plugin-web', tabId: tab.id, browserId });
         return res;
       } catch {
         if (destroyed || !pluginWebTabsMap.has(tab.id)) return null;
         const err = { code: 'internal', message: '打开插件网页时与桌面宿主通信失败。' };
         const cur = pluginWebTabsMap.get(tab.id) || nextEntry;
-        pluginWebTabsMap.set(tab.id, { ...cur, error: err.message });
+        pluginWebTabsMap.set(tab.id, { ...cur, opened: wasOpened, error: err.message });
+        const curBrowser = browserTabsMap.get(browserId);
+        if (curBrowser) browserTabsMap.set(browserId, { ...curBrowser, opened: wasOpened, error: err.message });
         emit({ type: 'plugin-web', tabId: tab.id, browserId });
         return { ok: false, error: err };
       }
@@ -8303,6 +8387,13 @@
       const name = ev && ev.name;
       const input = (ev && ev.input && typeof ev.input === 'object') ? ev.input : {};
       let ok = false;
+      let errorCode = '';
+      let errorMessage = '';
+      const captureError = err => {
+        if (!err || typeof err !== 'object') return;
+        if (typeof err.code === 'string' && err.code) errorCode = err.code;
+        if (typeof err.message === 'string' && err.message.trim()) errorMessage = err.message.trim();
+      };
       try {
         if (name === 'files.reveal') {
           ok = await handleFilesReveal(input);
@@ -8320,12 +8411,58 @@
           } else if (kind === 'browser' && capabilities.workspaceBrowser) {
             const r = await openBrowserTab({ id: input.id, url: input.url });
             ok = Boolean(r && r.ok);
+            if (!ok) captureError(r && r.error);
           } else if (kind === 'files' && capabilities.workspacePickFolder && capabilities.tools) {
             // Reuse authorized open flow (files.scope + pickFolder); never open an empty shell Files tab
             const r = await openFilesFromLauncher();
             ok = Boolean(r && r.ok && r.value);
+            if (!ok) captureError(r && r.error);
           } else if (kind === 'plugin' && capabilities.tools && typeof input.pluginId === 'string' && input.pluginId) {
-            ok = openPluginPageTab(input.pluginId, input.page);
+            const plugin = state.plugins.find(p => p.id === input.pluginId && p.enabled);
+            const pages = plugin && plugin.contributes && Array.isArray(plugin.contributes.pages) ? plugin.contributes.pages : [];
+            const page = (input.page ? pages.find(pg => pg.id === input.page) : pages[0]) || null;
+            if (!plugin || !page) {
+              ok = false;
+              errorCode = 'notFound';
+            } else {
+              const tabId = makeTabKey('plugin', plugin.id, page.id);
+              const webUrl = fmt.pluginPageWebUrl(plugin.id, page);
+              const existed = state.tabs.some(t => t.id === tabId);
+              const prevActive = state.activeTabId;
+              const prevVisits = recentTabVisits.slice();
+              const tab = {
+                id: tabId,
+                kind: 'plugin',
+                pluginId: plugin.id,
+                pageId: page.id,
+                title: page.title || plugin.name
+              };
+              if (webUrl && capabilities.workspaceBrowser) {
+                ensureTab(tab);
+                state.activeTabId = tabId;
+                emit({ type: 'route' });
+                const wr = await openPluginWebViewForTab(tab);
+                if (!wr || !wr.ok) {
+                  ok = false;
+                  captureError(wr && wr.error);
+                  if (!existed) {
+                    const entry = pluginWebTabsMap.get(tabId);
+                    pluginWebTabsMap.delete(tabId);
+                    if (entry && entry.browserId) browserTabsMap.delete(entry.browserId);
+                    state.tabs = state.tabs.filter(t => t.id !== tabId);
+                    recentTabVisits = prevVisits.filter(id => state.tabs.some(t => t.id === id));
+                    state.activeTabId = state.tabs.some(t => t.id === prevActive)
+                      ? prevActive
+                      : (state.tabs[0] ? state.tabs[0].id : 'workbench');
+                    emit({ type: 'route' });
+                  }
+                } else {
+                  ok = true;
+                }
+              } else {
+                ok = openPluginPageTab(input.pluginId, input.page);
+              }
+            }
           } else if (kind === 'flows' && capabilities.tools) {
             openFlowsTab();
             ok = true;
@@ -8349,16 +8486,28 @@
           if (state.tabs.some(t => t.id === input.id)) {
             await activateTab(input.id);
             ok = true;
+          } else {
+            errorCode = 'notFound';
           }
         } else if (name === 'ui.tab.close' && typeof input.id === 'string' && input.id) {
           ok = await closeTab(input.id);
+          if (!ok) errorCode = 'notFound';
         }
-      } catch {
+      } catch (err) {
         ok = false;
+        captureError(err);
       }
       if (!destroyed && capabilities.workspaceReply && ev && typeof ev.requestId === 'string' && ev.requestId) {
+        const replyPayload = ok
+          ? { requestId: ev.requestId, ok: true }
+          : {
+              requestId: ev.requestId,
+              ok: false,
+              ...(errorCode ? { errorCode } : {}),
+              ...(errorMessage ? { errorMessage } : {})
+            };
         try {
-          await bridge.workspace.reply({ requestId: ev.requestId, ok });
+          await bridge.workspace.reply(replyPayload);
         } catch { /* ignore */ }
       }
       return ok;
@@ -8707,7 +8856,11 @@
           if (typeof info.openExternalTabUrl === 'string' && info.openExternalTabUrl.trim()) {
             const safeExt = fmt.safeMarkdownHref(info.openExternalTabUrl.trim());
             if (safeExt) {
-              void openBrowserTab({ url: safeExt });
+              void openBrowserTab({ url: safeExt }).then(r => {
+                if (!destroyed && r && !r.ok && r.error && r.error.message) {
+                  setNotice(r.error.message, 'warn');
+                }
+              });
             }
             if (!Object.prototype.hasOwnProperty.call(info, 'url') && !Object.prototype.hasOwnProperty.call(info, 'title')) return;
           }
@@ -8765,6 +8918,14 @@
       if (capabilities.approvals) {
         unsubscribeApprovals = bridge.approvals.onRequest(ev => {
           if (destroyed || !ev || typeof ev !== 'object') return;
+          if (ev.type === 'closed' && typeof ev.requestId === 'string') {
+            const next=state.approvalQueue.filter(item=>item.requestId!==ev.requestId);
+            if (next.length !== state.approvalQueue.length) {
+              state.approvalQueue=next;
+              emit({type:'approval-request'});
+            }
+            return;
+          }
           if (ev.type === 'auto') {
             setNotice('已自动通过：' + (ev.ruleLabel || ev.label || '工具授权'), 'info');
             return;

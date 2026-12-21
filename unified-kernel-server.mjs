@@ -1,62 +1,15 @@
 import { constants as osConstants, setPriority } from "node:os";
-import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-function withEndpointLock(file, fn) {
-  const lockFile = `${file}.lock`;
-  mkdirSync(dirname(lockFile), { recursive: true });
-  let fd = null;
-  const deadline = Date.now() + 2000;
-  while (fd == null) {
-    try {
-      fd = openSync(lockFile, 'wx');
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      try { if (Date.now() - statSync(lockFile).mtimeMs > 15_000) unlinkSync(lockFile); } catch {}
-      if (Date.now() >= deadline) throw new Error('端点文件锁争用超时');
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-    }
-  }
-  try { return fn(); }
-  finally {
-    try { closeSync(fd); } catch {}
-    try { unlinkSync(lockFile); } catch {}
-  }
-}
-
-export function registerUnifiedEndpoint(workersDir, { port, ownerInstanceId }) {
-  const file = join(resolve(workersDir), 'unified-kernel-endpoint.json');
-  return withEndpointLock(file, () => {
-    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    writeFileSync(tmp, JSON.stringify({
-      version: 2,
-      port,
-      pid: process.pid,
-      ownerInstanceId,
-      startedAt: new Date().toISOString(),
-    }), { flag: 'wx' });
-    renameSync(tmp, file);
-    return file;
-  });
-}
-
-export function clearUnifiedEndpoint(workersDir, ownerInstanceId) {
-  const file = join(resolve(workersDir), 'unified-kernel-endpoint.json');
-  try {
-    withEndpointLock(file, () => {
-      try {
-        const cur = JSON.parse(readFileSync(file, 'utf8'));
-        if (!ownerInstanceId || cur.ownerInstanceId === ownerInstanceId) unlinkSync(file);
-      } catch {}
-    });
-  } catch {}
-}
-
+import { registerUnifiedEndpoint, clearUnifiedEndpoint } from './kernel-endpoint.mjs';
+export { registerUnifiedEndpoint, clearUnifiedEndpoint };
 import { assertLegacyWriterStopped } from './desktop-employee-kernel.mjs';
-import { listHealthyJobs, readJob } from './jobs.mjs';
+import { readJob } from './jobs.mjs';
+import { createDirectoryJobs } from './directory-jobs.mjs';
 import { readPublicConversation } from './public-conversation.mjs';
 import { TALK_IMAGE_MAX_BYTES } from './talk-attachments.mjs';
 import { createUnifiedEmployeeKernel } from './unified-employee-kernel.mjs';
@@ -191,17 +144,22 @@ export function createUnifiedKernelServer({
     return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress || '');
   }
 
-  function latestJobsIndex() {
+  // Only historical previews are indexed. Never cache lane state or ownership.
+  const directory = createDirectoryJobs(kernel.workersDir, { watchChanges: true });
+  function latestJobsIndex(jobs) {
     const map = new Map();
     try {
-      for (const j of listHealthyJobs(kernel.workersDir, { limit: 400 })) {
+      for (const j of jobs.slice(-400)) {
         if (!j.worker) continue;
         const prev = map.get(j.worker);
         const curTs = String(j.updatedAt || j.finishedAt || j.createdAt || '');
         const prevTs = prev ? String(prev.updatedAt || prev.finishedAt || prev.createdAt || '') : '';
         if (!prev || curTs >= prevTs) map.set(j.worker, j);
       }
-    } catch {}
+      for (const [name, meta] of map) {
+        if (meta.status === 'done') map.set(name, directory.materialize(meta));
+      }
+    } catch { map.clear(); }
     return map;
   }
 
@@ -219,7 +177,7 @@ export function createUnifiedKernelServer({
     }
   }
 
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     let url;
     try {
       url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -249,17 +207,18 @@ export function createUnifiedKernelServer({
         }
         if (url.pathname === '/api/workers') {
           const includeRemote = url.searchParams.get('includeRemote') === '1';
+          const jobMap = !includeRemote && req.headers['x-ox-roster'] === 'live-only'
+            ? null : latestJobsIndex(await directory.recent(400));
           const list = includeRemote
             ? await kernel.listAllWorkers({ includeRemote: true })
-            : kernel.listWorkers();
-          const jobMap = latestJobsIndex();
+            : await kernel.listWorkers();
           const workers = list.map(w => w.remote ? w : buildWorkerSummary(w, jobMap));
           return sendJson(res, 200, { ok: true, workers });
         }
         if (url.pathname.startsWith('/api/jobs/') && url.searchParams.get('conversation') === '1') {
           const jobId = decodeURIComponent(url.pathname.slice('/api/jobs/'.length));
           if (!JOB_ID_RE.test(jobId)) return sendJson(res, 400, { error: '无效的任务 ID' });
-          const job = kernel.getJob(jobId);
+          const job = await kernel.getJob(jobId);
           if (!job) return sendJson(res, 404, { error: '无此任务' });
           const tail = url.searchParams.get('tail') === '1';
           const offset = Number(url.searchParams.get('offset'));
@@ -289,9 +248,16 @@ export function createUnifiedKernelServer({
     try {
       if (url.pathname === '/status' && req.method === 'GET') {
         const requestedWorker = url.searchParams.get('worker') || defaultWorker || '';
-        const jobMap = latestJobsIndex();
+        if (!requestedWorker && url.searchParams.get('probe') === '1') {
+          // Same authenticated writer-fence check as /status, no directory or job I/O.
+          let canSend = true;
+          try { assertExclusive(null); } catch { canSend = false; }
+          return sendJson(res, 200, { version: 2, online: true, canSend });
+        }
+        const recent = await directory.recent(1000);
+        const jobMap = latestJobsIndex(recent);
         if (requestedWorker) {
-          const w = kernel.listWorkers().find(x => x.name === requestedWorker);
+          const w = (await kernel.listWorkers()).find(x => x.name === requestedWorker);
           if (!w) return sendJson(res, 404, { error: '未找到托管员工' });
           let canSend = true;
           try { assertExclusive(w.name); } catch { canSend = false; }
@@ -305,8 +271,8 @@ export function createUnifiedKernelServer({
         }
         let canSend = true;
         try { assertExclusive(null); } catch { canSend = false; }
-        const unread = url.searchParams.get('unread') === '1' ? projectUnifiedUnread(kernel.workersDir) : null;
-        const workers = kernel.listWorkers().map(w => ({ ...buildWorkerSummary(w, jobMap), ...unread?.(w.name) }));
+        const unread = url.searchParams.get('unread') === '1' ? projectUnifiedUnread(kernel.workersDir, recent) : null;
+        const workers = (await kernel.listWorkers()).map(w => ({ ...buildWorkerSummary(w, jobMap), ...unread?.(w.name) }));
         return sendJson(res, 200, {
           version: 2,
           online: true,
@@ -318,7 +284,7 @@ export function createUnifiedKernelServer({
 
       if (url.pathname === '/read' && req.method === 'POST') {
         const { worker, observedAt } = await readJsonBody(req, 4096);
-        if (typeof worker !== 'string' || !kernel.listWorkers().some(w => w.name === worker)) {
+        if (typeof worker !== 'string' || !(await kernel.listWorkers()).some(w => w.name === worker)) {
           return sendJson(res, 404, { error: '未找到托管员工' });
         }
         const ok = markUnifiedWorkerRead(kernel.workersDir, worker, observedAt);
@@ -330,7 +296,7 @@ export function createUnifiedKernelServer({
         const mimeType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
         const originalName = url.searchParams.get('name') || 'image.png';
         const data = await readBinaryBody(req, TALK_IMAGE_MAX_BYTES);
-        const attachment = kernel.uploadAttachment({ data, mimeType, originalName });
+        const attachment = await kernel.uploadAttachment({ data, mimeType, originalName });
         return sendJson(res, 201, {
           ok: true,
           attachment: {
@@ -354,7 +320,7 @@ export function createUnifiedKernelServer({
         const mode = body.mode || 'queue';
         if (!['queue', 'steer', 'message', 'auto'].includes(mode)) return sendJson(res, 400, { error: '无效的投递模式' });
         assertExclusive(workerId);
-        const job = kernel.submit({
+        const job = await kernel.submit({
           worker: workerId,
           operationId: body.operationId,
           task: text,
@@ -368,7 +334,7 @@ export function createUnifiedKernelServer({
       if (url.pathname === '/receipt' && req.method === 'GET') {
         const opId = url.searchParams.get('operationId') || '';
         if (!UUID_RE.test(opId)) return sendJson(res, 400, { error: '无效的 operationId' });
-        const job = kernel.status(opId);
+        const job = await kernel.status(opId);
         const expectedWorker = url.searchParams.get('worker') || defaultWorker || '';
         if (!job || (expectedWorker && job.worker !== expectedWorker)) {
           return sendJson(res, 404, { error: '无此任务' });
@@ -400,25 +366,25 @@ export function createUnifiedKernelServer({
       if (url.pathname === '/model-switch' && req.method === 'GET') {
         const switchId = url.searchParams.get('id') || '';
         if (switchId) {
-          const rec = kernel.getModelSwitch(switchId);
+          const rec = await kernel.getModelSwitch(switchId);
           return rec ? sendJson(res, 200, rec) : sendJson(res, 404, { error: '未找到切换请求' });
         }
         const workerId = url.searchParams.get('worker') || defaultWorker || '';
         if (!workerId) return sendJson(res, 400, { error: '缺少 worker 参数' });
-        const status = kernel.getModelSwitchStatus(workerId);
+        const status = await kernel.getModelSwitchStatus(workerId);
         return status ? sendJson(res, 200, status) : sendJson(res, 404, { error: '未找到托管员工' });
       }
 
       if (url.pathname === '/model-switch' && req.method === 'POST') {
         const body = await readJsonBody(req);
         if (body.operation === 'cancel') {
-          const rec = kernel.cancelModelSwitch(String(body.id || ''));
+          const rec = await kernel.cancelModelSwitch(String(body.id || ''));
           return sendJson(res, 200, rec);
         }
         const workerId = String(body.worker || defaultWorker || '').trim();
         if (!workerId) return sendJson(res, 400, { error: '缺少 worker 参数' });
         assertExclusive(workerId);
-        const rec = kernel.requestModelSwitch(workerId, {
+        const rec = await kernel.requestModelSwitch(workerId, {
           backend: body.backend,
           model: body.model,
           thinking: body.thinking,
@@ -444,7 +410,7 @@ export function createUnifiedKernelServer({
         const body = await readJsonBody(req);
         const workerId = body.worker || defaultWorker || undefined;
         assertExclusive(workerId || null);
-        const result = kernel.promote({
+        const result = await kernel.promote({
           worker: workerId,
           operationId: body.operationId,
           jobId: body.jobId,
@@ -456,7 +422,7 @@ export function createUnifiedKernelServer({
         const body = await readJsonBody(req);
         const workerId = body.worker || defaultWorker || undefined;
         assertExclusive(workerId || null);
-        const result = kernel.edit({
+        const result = await kernel.edit({
           worker: workerId,
           operationId: body.operationId,
           jobId: body.jobId,
@@ -468,7 +434,7 @@ export function createUnifiedKernelServer({
       if (url.pathname === '/comm/inbox' && req.method === 'GET') {
         const workerId = url.searchParams.get('worker') || defaultWorker || '';
         if (!workerId) return sendJson(res, 400, { error: '缺少 worker 参数' });
-        const messages = kernel.listInbox(workerId, {
+        const messages = await kernel.listInbox(workerId, {
           unreadOnly: url.searchParams.get('unreadOnly') === '1',
           includeSent: url.searchParams.get('includeSent') === '1',
           limit: Number(url.searchParams.get('limit')) || 50,
@@ -478,13 +444,13 @@ export function createUnifiedKernelServer({
 
       if (url.pathname === '/comm/send' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const message = kernel.sendMessage({ from: body.from, to: body.to, content: body.content });
+        const message = await kernel.sendMessage({ from: body.from, to: body.to, content: body.content });
         return sendJson(res, 201, { ok: true, message });
       }
 
       if (url.pathname === '/comm/assign' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const request = kernel.assignTask({
+        const request = await kernel.assignTask({
           from: body.from,
           to: body.to,
           task: body.task,
@@ -519,6 +485,19 @@ export function createUnifiedKernelServer({
       return sendJson(res, code, { error: err.message || String(err) });
     }
   });
+  server.once('close', () => directory.close());
+  return server;
+}
+
+export function buildWriterFence(dir, cfg) {
+  const legacyFile = join(dir, '..', 'service', 'pi-process.json');
+  return (workerId = null) => {
+    if (cfg.legacyPaused === true && workerId) {
+      const w = getWorkerRegistrySnapshot(dir).get(workerId);
+      if (w && w.status === 'vacation') return;
+    }
+    assertLegacyWriterStopped(legacyFile);
+  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -531,56 +510,58 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     if (process.platform === "win32") { try { setPriority(0, osConstants.priority.PRIORITY_HIGH); } catch { /* scheduling hint, not startup requirement */ } }
     const dir = resolve(cfg.workersDir);
-    const legacyFile = join(dir, '..', 'service', 'pi-process.json');
     const allowedWorkers = cfg.version === 2 ? (cfg.workers ?? '*') : [cfg.worker];
     const defaultWorker = cfg.version === 1 ? cfg.worker : (Array.isArray(cfg.workers) && cfg.workers.length === 1 ? cfg.workers[0] : null);
 
-    const assertExclusive = (workerId = null) => {
-      if (cfg.legacyPaused === true && workerId) {
-        const w = getWorkerRegistrySnapshot(dir).get(workerId);
-        if (w && w.status === 'vacation') return;
-      }
-      assertLegacyWriterStopped(legacyFile);
-    };
+    const assertExclusive = buildWriterFence(dir, cfg);
 
     assertExclusive(defaultWorker);
     const kernel = createUnifiedEmployeeKernel({
       workersDir: dir,
       allowedWorkers,
+      deferDispatch: cfg.version===2 && cfg.splitControl!==false,
       productionFence: { assertExclusive },
       defaultCwd: cfg.cwd || resolve(dir, '..', '..'),
     });
-    const server = createUnifiedKernelServer({
-      kernel,
-      secret: cfg.secret,
-      defaultWorker,
-      assertExclusive,
-      allowLoopbackMobileApi: cfg.allowLoopbackMobileApi !== false,
-    });
-    server.once('error', async (err) => {
-      console.error(err.message);
-      await kernel.close({ force: true }).catch(() => {});
-      process.exitCode = 1;
-    });
-    server.listen(cfg.port, '127.0.0.1', () => {
-      try { registerUnifiedEndpoint(dir, { port: cfg.port, ownerInstanceId: kernel.ownerInstanceId }); } catch {}
-      console.log(JSON.stringify({
-        version: 2,
-        port: cfg.port,
-        workers: kernel.listWorkers().length,
-        scope: allowedWorkers,
-        ready: true,
-      }));
-    });
-    const shutdown = () => {
-      clearUnifiedEndpoint(dir, kernel.ownerInstanceId);
-      server.close(async () => {
-        try { await kernel.close({ force: true }); }
-        catch (err) { console.error(err.message); }
+    if (cfg.version === 2 && cfg.splitControl !== false) {
+      const { startExecutionHost } = await import('./execution-host.mjs');
+      await startExecutionHost({ kernel, cfg, assertExclusive, defaultWorker,
+        onReady: () => console.log(JSON.stringify({version:2,port:cfg.port,
+          workers:kernel.listWorkers().length,scope:allowedWorkers,ready:true,splitControl:true})),
       });
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
+    } else {
+      const server = createUnifiedKernelServer({
+        kernel,
+        secret: cfg.secret,
+        defaultWorker,
+        assertExclusive,
+        allowLoopbackMobileApi: cfg.allowLoopbackMobileApi !== false,
+      });
+      server.once('error', async (err) => {
+        console.error(err.message);
+        await kernel.close({ force: true }).catch(() => {});
+        process.exitCode = 1;
+      });
+      server.listen(cfg.port, '127.0.0.1', () => {
+        try { registerUnifiedEndpoint(dir, { port: cfg.port, ownerInstanceId: kernel.ownerInstanceId }); } catch {}
+        console.log(JSON.stringify({
+          version: 2,
+          port: cfg.port,
+          workers: kernel.listWorkers().length,
+          scope: allowedWorkers,
+          ready: true,
+        }));
+      });
+      const shutdown = () => {
+        clearUnifiedEndpoint(dir, kernel.ownerInstanceId);
+        server.close(async () => {
+          try { await kernel.close({ force: true }); }
+          catch (err) { console.error(err.message); }
+        });
+      };
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
+    }
   } catch (err) {
     console.error(err.message);
     process.exitCode = 1;

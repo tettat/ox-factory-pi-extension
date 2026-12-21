@@ -482,3 +482,24 @@ test('writes leapfrog queued speculative reads; expired receipt cleanup cannot a
   assert.ok(res.data.acknowledgements.includes(orphan.id));
   assert.equal(f.h.state.commands[background.id].result, undefined);
 });
+
+test('negotiated history pages and compact read acknowledgements round-trip through a paired Hub',async t=>{
+  const f=await fixture(t), worker='测试员工';
+  const j=createJob(f.workersDir,{worker,task:'page'});
+  appendJobEvent(j,{type:'text',text:'hello'});
+  updateJob(j,{status:'done',fullOutput:'hello'});
+  const ask=body=>f.envelope('worker.detail',{worker,page:'head',readHistory:true,...body});
+  assert.equal((await f.request('/api/commands',{...ask({readHistory:false}),background:true},f.owner)).status,400);
+  const head=(await f.complete(ask())).result.data;
+  assert.equal(head.jobs.length,1);
+  assert.equal(head.jobs[0].reply,'hello');
+  const delta=(await f.complete(ask({base:head.revision}))).result.data;
+  assert.equal(delta.deltaFrom,head.revision);
+  assert.deepEqual(delta.jobs,[]);
+  const ack=await f.complete(f.envelope('read.mark',{worker,compact:true,tokens:[delta.historyRead.token]}));
+  assert.deepEqual(ack.result.data.acknowledged,[delta.historyRead.revision]);
+  assert.equal(ack.result.data.worker,undefined);
+  const device=f.h.state.devices[f.deviceId];
+  device.snapshot.capabilities=device.snapshot.capabilities.filter(x=>x!=='history-pages-v1');
+  assert.equal((await f.request('/api/commands',ask(),f.owner)).status,409);
+});

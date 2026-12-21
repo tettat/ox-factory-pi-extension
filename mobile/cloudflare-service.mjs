@@ -15,10 +15,10 @@ const abort = new AbortController();
 process.once('SIGINT', () => abort.abort()); process.once('SIGTERM', () => abort.abort());
 if (mode === 'browser') {
   const { runBrowserAgent } = await import('./browser-agent.mjs');
-  await runBrowserAgent({ configFile: join(c.browserState, 'config.json'), stateDir: c.browserState, instanceStateDir: c.browserInstances, signal: abort.signal });
+  await runBrowserAgent({ configFile: join(c.browserState, 'config.json'), stateDir: c.browserState, instanceStateDir: c.browserInstances, connectorDir:c.connectorState, signal: abort.signal });
 } else if (mode === 'desktop') {
   const { runDesktopAgent } = await import('./desktop-agent.mjs');
-  await runDesktopAgent({ configFile: join(c.desktopState, 'config.json'), stateDir: c.desktopState, signal: abort.signal });
+  await runDesktopAgent({ configFile: join(c.desktopState, 'config.json'), stateDir: c.desktopState, connectorDir:c.connectorState, signal: abort.signal });
 } else if (mode === 'supervise') {
   mkdirSync(c.stateDir, { recursive: true }); const unlock = lockProcess(join(c.stateDir, 'supervisor.lock'));
   process.once('exit', unlock);

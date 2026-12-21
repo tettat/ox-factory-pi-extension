@@ -46,7 +46,8 @@ function openBusiness(dir,{changed=()=>{},onMirrorDirty=()=>{},onApprovalsChange
       if(name==='approvals.reply'){
         keys(i,['requestId','ok']);
         if(!require('../core/errors.cjs').uuid(i.requestId)||typeof i.ok!=='boolean')fail('invalid');
-        const resolved=tools.bus.reply({requestId:i.requestId,ok:i.ok},'native');
+        const resolved=tools.bus.listApprovals().some(a=>a.requestId===i.requestId) &&
+          tools.bus.reply({requestId:i.requestId,ok:i.ok},'native');
         return {resolved,requestId:i.requestId,ok:i.ok};
       }
       if(name==='mirror.dirty'){

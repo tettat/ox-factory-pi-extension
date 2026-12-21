@@ -1,5 +1,5 @@
 importScripts('/vendor/precache.js');
-const CACHE = 'ox-mobile-shell-v28-steer43';
+const CACHE = 'ox-mobile-shell-v29-smart45';
 const SHELL = ['/', '/app.js', '/realtime.js', '/ui.js', '/attention.js', '/image-limits.js', '/image-transfer.js', '/cache.js', '/prefetch.js', '/browser.js', '/browser-geometry.js', '/desktop.js', '/desktop-channel.js', '/markdown.js', '/style.css', '/manifest.webmanifest', '/icon.svg', ...self.OX_MARKUP_ASSETS];
 self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('ox-mobile-shell-') && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));

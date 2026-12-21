@@ -12,8 +12,8 @@ android {
         applicationId = "cn.oxfactory.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 44
-        versionName = "0.1.43-beta"
+        versionCode = 46
+        versionName = "0.1.45-beta"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }

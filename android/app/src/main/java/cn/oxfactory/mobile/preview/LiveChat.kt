@@ -69,9 +69,23 @@ import org.json.JSONObject
     PreserveChatReadingPosition(list,latestThreshold)
     val conversation=remember(s.messages) {conversationEntries(s.messages)}
     val requestIds=remember(conversation) {conversation.filter {it.human}.map {it.id.removePrefix("request:")}.toSet()}
-    val pending=s.deliveries.filter { !it.hidden && it.device==s.selected && it.worker==w.id && JSONObject(it.result).obj("request").str("id").let {id->id.isBlank() || id !in requestIds} }
+    val earliest=conversation.firstOrNull()?.time
+    val pending=s.deliveries.filter { !it.hidden &&
+        !(it.phase=="delivered" && s.history.hasMore && earliest!=null && it.created<earliest) && it.device==s.selected && it.worker==w.id && JSONObject(it.result).obj("request").str("id").let {id->id.isBlank() || id !in requestIds} }
     val timeline=chatTimeline(conversation,pending)
     val displayed=timeline.take(count)
+    // Only prefetch when the user actually scrolls into the last few loaded
+    // rows. Do not fetch an entire archive just because the screen is tall.
+    val nearTop by remember(list,displayed.size) {derivedStateOf {
+        list.isScrollInProgress && displayed.size>=10 && list.firstVisibleItemIndex>0 &&
+            (list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= displayed.size-5
+    }}
+    LaunchedEffect(nearTop,s.history.visit){
+        if(nearTop && !s.history.loading && !s.history.retry && timeline.size<=count && s.history.hasMore){
+            count+=CHAT_PAGE_SIZE
+            repo.loadOlder()
+        }
+    }
     var loaded by remember(s.account,s.selected,w.id) {mutableStateOf(false)}
     LaunchedEffect(s.workerLoadCompletedAt) {if(s.workerLoadCompletedAt>0) {loaded=true;delay(850);loaded=false} else loaded=false}
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -109,7 +123,15 @@ import org.json.JSONObject
                     }
                   } else row.message?.let {entry->MessageCard(repo,s,w.id,entry,{clipboard.setText(AnnotatedString(entry.text))}) {problem=it}}
                 }
-                if(timeline.size>count) item {TextButton({count+=60},Modifier.fillMaxWidth()) {Text("更早的消息")}}
+                if(timeline.size>count || s.history.hasMore || s.history.loading) item(key="chat:older") {
+                    val local=timeline.size>count
+                    TextButton({
+                        count+=CHAT_PAGE_SIZE
+                        if(!local)repo.loadOlder()
+                    },Modifier.fillMaxWidth(),enabled=local || !s.history.loading) {
+                        Text(when {local->"更早的消息";s.history.loading->"正在加载…";s.history.retry->"重试加载更早的消息";else->"更早的消息"})
+                    }
+                }
                 if(conversation.isEmpty() && pending.isEmpty()) item {
                     Column(Modifier.fillMaxWidth().padding(vertical=24.dp),horizontalAlignment=Alignment.CenterHorizontally) {
                         if(s.loadingWorker) FactoryMascot("running",Modifier.width(240.dp).height(108.dp))

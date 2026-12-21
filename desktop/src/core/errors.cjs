@@ -94,12 +94,20 @@ const messages = Object.freeze({
   mirrorDenied: '无权控制该远程浏览器视图。'
 });
 class DeskError extends Error {
-  constructor(code) { super(messages[code]); this.code = code; }
+  constructor(code, customMessage) {
+    const clean = typeof customMessage === 'string'
+      ? customMessage.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 240)
+      : '';
+    super(clean || messages[code]);
+    this.code = code;
+    if (clean) this.customMessage = clean;
+  }
 }
-function fail(code) { throw new DeskError(code); }
+function fail(code, customMessage) { throw new DeskError(code, customMessage); }
 function publicError(e) {
   const code = e instanceof DeskError && Object.hasOwn(messages, e.code) ? e.code : 'internal';
-  return { code, message: messages[code] };
+  const message = e instanceof DeskError && e.customMessage ? e.customMessage : messages[code];
+  return { code, message };
 }
 const uuid = v => typeof v === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v);
 function keys(v, allowed) {

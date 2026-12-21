@@ -176,3 +176,27 @@ test('slow independent question leaves heartbeats and employee messages availabl
   await c.cycle({backgroundSnapshot:true});
   assert.equal(frames[3].results[0].id,branch.id);
 });
+
+test('compact read receipts do not hold the send or heartbeat lane',async t=>{
+  const stateDir=fixture(t), frames=[], executed=[];
+  let finish;
+  const waiting=new Promise(resolve=>{finish=resolve;});
+  const branch={...cmd,id:'fork-job',action:'read.mark',body:{compact:true}};
+  const c=createConnector({hub,stateDir,credential:'test',adapter:{
+    snapshot:async()=>({}),execute:async c=>{executed.push(c.action);return c.action==='read.mark'?waiting:{ok:true};}
+  },fetchImpl:async(url,{body})=>{
+    if(url.endsWith('/authorize'))return ok({});
+    const frame=JSON.parse(body);frames.push(frame);
+    return ok({...payload,acknowledgements:frame.results.map(r=>r.id),
+      commands:frames.length===1?[branch]:frames.length===2?[branch,cmd]:[]});
+  }});
+  t.after(()=>c.close());
+  await c.cycle({backgroundSnapshot:true});
+  await c.cycle({backgroundSnapshot:true});
+  await c.cycle({backgroundSnapshot:true});
+  assert.deepEqual(executed,['read.mark','talk.send']);
+  assert.equal(frames[2].results[0].id,cmd.id);
+  finish({acknowledged:['test']});await nextTurn();
+  await c.cycle({backgroundSnapshot:true});
+  assert.equal(frames[3].results[0].id,branch.id);
+});

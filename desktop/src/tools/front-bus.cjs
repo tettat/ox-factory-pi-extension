@@ -17,6 +17,9 @@ class FrontBus{
     return out;
   }
   _emitApprovals(){try{this.onApprovalsChanged(this.listApprovals());}catch{}}
+  _clearUi(requestId){
+    try { this.notify({type:'approval.closed',requestId}); } catch {}
+  }
   ask(type,name,input){
     if(!this.ui)fail('noWindow');
     const isTeardown=name==='mirror.release'||name==='mirror.connectorDisconnect';
@@ -36,7 +39,7 @@ class FrontBus{
       const timer=setTimeout(()=>{
         const hadApproval=this.pending.get(requestId)?.type==='approval';
         this.pending.delete(requestId);
-        if(hadApproval)this._emitApprovals();
+        if(hadApproval){this._emitApprovals();this._clearUi(requestId);}
         reject(new DeskError('timedOut'));
       },wait);
       this.pending.set(requestId,{resolve,reject,timer,type,approval});
@@ -44,15 +47,24 @@ class FrontBus{
       this.notify({type,name,input,requestId});
     });
   }
-  reply(i,source){keys(i,source==='native'?['requestId','ok','value','errorCode']:['requestId','ok']);const p=this.pending.get(i.requestId);
+  reply(i,source){keys(i,source==='native'?['requestId','ok','value','errorCode','errorMessage']:['requestId','ok','errorCode','errorMessage']);const p=this.pending.get(i.requestId);
     if(!p||typeof i.ok!=='boolean'||(p.type==='approval'||p.type==='native.command')!==(source==='native'))return false;
     this.pending.delete(i.requestId);clearTimeout(p.timer);
-    if(p.type==='approval')this._emitApprovals();
-    if(i.ok)p.resolve(p.type==='native.command'?i.value:{applied:true});else p.reject(new DeskError(source==='native'&&Object.hasOwn(require('../core/errors.cjs').messages,i.errorCode)?i.errorCode:'denied'));return true;
+    if(p.type==='approval'){this._emitApprovals();this._clearUi(i.requestId);}
+    if(i.ok)p.resolve(p.type==='native.command'?i.value:{applied:true});
+    else{
+      const {messages}=require('../core/errors.cjs');
+      const hasKnownCode=typeof i.errorCode==='string'&&Object.hasOwn(messages,i.errorCode);
+      const fallbackCode=p.type==='approval'?'denied':'internal';
+      const code=hasKnownCode?i.errorCode:fallbackCode;
+      const msg=typeof i.errorMessage==='string'?i.errorMessage.replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,240):'';
+      p.reject(new DeskError(code,msg||undefined));
+    }
+    return true;
   }
   gone(){
     const hadApprovals=[...this.pending.values()].some(p=>p.type==='approval');
-    this.ui=null;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new DeskError('noWindow'));}this.pending.clear();
+    this.ui=null;for(const a of this.listApprovals(0))this._clearUi(a.requestId);for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(new DeskError('noWindow'));}this.pending.clear();
     if(hadApprovals)this._emitApprovals();
   }
 }

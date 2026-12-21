@@ -47,10 +47,25 @@ class HubRepository(private val context: Context,
     private val mutable = MutableStateFlow(HubUiState(endpoint=prefs.getString("endpoint",null) ?: HubUiState().endpoint,
         theme=prefs.getString("theme","paper") ?: "paper",reduceMotion=prefs.getBoolean("reduce-motion",false),
         chatFont=ChatFont.fromId(prefs.getString("chat-font",null)),
-        realtimeEnabled=prefs.getString("endpoint",null)==HOME_LAN_HTTP_ORIGIN && prefs.getBoolean("lan-realtime",false)))
+        realtimeEnabled=smartTransport(prefs.getString("endpoint",null) ?: CLOUD_LINK,prefs.getBoolean("lan-realtime",false))))
     val state = mutable.asStateFlow()
     @Volatile private var api = newApi(mutable.value.endpoint,vault,mutable.value.realtimeEnabled)
     @Volatile private var foreground = false
+    @Volatile private var inputAt=android.os.SystemClock.elapsedRealtime()
+    @Volatile private var awayAt=inputAt
+    @Volatile private var linkBudget=0
+    private val habits=ConcurrentHashMap<String,String>()
+    private fun phase():LinkPhase {
+        val now=android.os.SystemClock.elapsedRealtime()
+        val s=mutable.value
+        return linkPhase(foreground,s.activeWorker.isNotBlank(),s.deliveries.any{it.pending},now-inputAt,now-awayAt)
+    }
+    fun interacted(){
+        val now=android.os.SystemClock.elapsedRealtime()
+        val wake=now-inputAt>60_000
+        inputAt=now
+        if(wake)syncWake.trySend(Unit)
+    }
     private val detailLocks = ConcurrentHashMap<String,Mutex>()
     private val stateLock = Mutex()
     private val connectionLock = Mutex()
@@ -60,7 +75,58 @@ class HubRepository(private val context: Context,
     private val cacheLock = Mutex()
     private val usageRequest = AtomicLong()
     private val syncWake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var switchSafe=false
+    private val routes=TrustedRoutes(context,scope){if(foreground)syncWake.trySend(Unit)}
+    fun switchWindow(safe:Boolean){val old=switchSafe;switchSafe=safe;if(!old&&safe&&routes.enabled)syncWake.trySend(Unit)}
+    fun autoRoute(enabled:Boolean){
+        if(enabled) {
+            val net=routes.wifi()
+            if(net==null || api.origin!=HOME_LAN_HTTP_ORIGIN || !mutable.value.authenticated ||
+                db.get("last-account:$CLOUD_LINK").isBlank()){
+                mutable.update{it.copy(error="请先配对公网，再在家中 Wi-Fi 连接局域网后开启")};return
+            }
+            routes.trust(net)
+            // The trust is process-local. A cold start must not probe a new WLAN.
+            prefs.edit().putString("endpoint",CLOUD_LINK).apply()
+        } else {
+            routes.disable()
+            prefs.edit().putString("endpoint",api.origin).apply()
+        }
+        mutable.update{it.copy(autoRoute=routes.enabled)}
+    }
+    private suspend fun checkRoute(){
+        val s=mutable.value
+        fun safe()=foreground && switchSafe && s.authenticated && s.activeWorker.isBlank() &&
+            s.deliveries.none{it.pending} && s.resolvingApprovals.isEmpty() && s.activeApproval()==null &&
+            !s.refreshing && !s.loadingWorker
+        if(!routes.enabled || !safe() || !connectionLock.tryLock())return
+        var candidate:HubApi?=null
+        try {
+            val target=routes.next(s.endpoint,stateFailures>=2 || (s.device?.online==false && s.lastSync>0))?:return
+            val account=db.get("last-account:$target")
+            if(account.isBlank())return
+            val a=newApi(target,vault,true);candidate=a
+            if(target==HOME_LAN_HTTP_ORIGIN)a.routeAllowed={routes.home()}
+            if(!a.hasSavedSession())return
+            val me=withTimeoutOrNull(5500){a.me()}?:return
+            if(accountScope(target,me.str("principalId").ifBlank{me.str("id")})!=account)return
+            val preview=withTimeoutOrNull(6000){a.request("/api/state")}?:return
+            val saved=db.get("selected:$account")
+            if(preview.arr("devices").objects().none{it.optBoolean("online")&&(saved.isBlank()||it.str("id")==saved)})return
+            if(!safe() || !routes.enabled || target==HOME_LAN_HTTP_ORIGIN && !routes.home())return
+            val current=mutable.value
+            if(current.account!=s.account||current.sessionId!=s.sessionId||current.activeWorker.isNotEmpty()||
+                current.deliveries.any{it.pending}||current.activeApproval()!=null||current.resolvingApprovals.isNotEmpty())return
+            val old=api;api=a;wireRealtime(a);old.close()
+            prefs.edit().putString("endpoint",CLOUD_LINK).apply()
+            stateFailures=0;linkBudget=0;adopt(a,me);recoverDeliveries();recoverImageUploads()
+            mutable.update{it.copy(autoRoute=true,realtimeConnected=a.realtimeConnected)}
+        } catch(e:CancellationException){throw e} catch(_:Exception){ /* the current route remains authoritative */ }
+        finally{if(candidate!==api)candidate?.close();connectionLock.unlock()}
+    }
     @Volatile private var stateFailures = 0
+    private val visitIds=AtomicLong()
+    private val readLane=ReadLane(scope)
     private val readRevisions = ConcurrentHashMap<String,String>()
     private val readOverrides = ConcurrentHashMap<String,Pair<Long,JSONObject>>()
     private var lastDetail = 0L
@@ -77,19 +143,36 @@ class HubRepository(private val context: Context,
             mutable.update { it.copy(ready=true) }; authenticate()
             while(isActive) {
                 if(foreground && !mutable.value.authenticated && !mutable.value.loginRequired) authenticate()
-                if(mutable.value.authenticated) {
+                if(routes.enabled)checkRoute()
+                if(routes.enabled && api.origin==HOME_LAN_HTTP_ORIGIN && !routes.home()){
+                    api.rest()
+                    mutable.update{it.copy(devices=it.devices.map{d->d.copy(online=false)})}
+                    withTimeoutOrNull(6000){syncWake.receive()}; continue
+                }
+                val currentPhase=phase()
+                api.phase(if(!foreground)"sleep" else if(currentPhase==LinkPhase.IDLE)"idle" else "active")
+                if(currentPhase==LinkPhase.SLEEP)api.rest()
+                else if(mutable.value.authenticated) {
                     refreshNow()
                     val s=mutable.value
-                    if(foreground && s.activeWorker.isNotBlank() && (api.realtimeConnected || System.currentTimeMillis()-lastDetail > 4000)) {
+                    if(foreground && s.activeWorker.isNotBlank() && System.currentTimeMillis()-lastDetail > (if(api.realtimeConnected)950L else 4000L)) {
                         val w=s.workers.find {it.id==s.activeWorker};val seen=detailVersions[conversationScope(s.account,s.selected,s.activeWorker)]
                         val revision=if(w!=null && s.device!=null)previewCandidate(s.device!!,w).revision else ""
-                        if(w?.busy==true || seen==null || seen.first!=revision || System.currentTimeMillis()-seen.second>60_000) scope.launch { loadWorker(s.activeWorker,ConversationLoad.POLL,s.account,s.selected) }
+                        if(seen==null || seen.first!=revision || System.currentTimeMillis()-seen.second > (if(w?.busy==true)5000L else 60_000L)) scope.launch { loadWorker(s.activeWorker,ConversationLoad.POLL,s.account,s.selected) }
                     }
                     prefetch()
                 }
                 // Best effort while the process lives, not a permanent foreground
                 // service. Android may suspend/kill us; resume wakes immediately.
-                withTimeoutOrNull(if(api.realtimeConnected)20000 else syncDelayMillis(foreground,mutable.value.activeWorker.isNotBlank(),stateFailures)) {syncWake.receive()}
+                val pause=watchdog(currentPhase,api.realtimeConnected,linkBudget,stateFailures)
+                val due=if(currentPhase==LinkPhase.BACKGROUND)
+                    minOf(pause,(180_000-(android.os.SystemClock.elapsedRealtime()-awayAt)).coerceAtLeast(100L)) else pause
+                val notified=withTimeoutOrNull(due) {syncWake.receive()}!=null
+                if(notified && api.realtimeConnected && stateFailures==0) {
+                    // Merge back-to-back state hints, never delay the receipt waiter.
+                    delay(if(foreground)140 else 900)
+                    syncWake.tryReceive()
+                }
             }
         }
     }
@@ -129,6 +212,7 @@ class HubRepository(private val context: Context,
         }
     }
     private fun wireRealtime(a:HubApi) {
+        if(a.origin==HOME_LAN_HTTP_ORIGIN)a.routeAllowed={!routes.enabled || routes.home()}
         // Capture the account at the start, not after a slow response or switch.
         a.onDiagnosticCommand={device,action,id->
             val account=mutable.value.account
@@ -143,7 +227,7 @@ class HubRepository(private val context: Context,
             if(topic=="disconnected" || topic=="connected")
                 diag(a,s.account,s.selected,"socket",if(topic=="disconnected")"WS_DISCONNECTED" else null)
             mutable.update{it.copy(realtimeConnected=a.realtimeConnected)}
-            if(topic in setOf("state","connected","disconnected"))syncWake.trySend(Unit)
+            if(topic in setOf("connected","disconnected") || topic=="state" && foreground) syncWake.trySend(Unit)
         }
     }}
     private fun current(a: HubApi, account: String? = null) = a === api && (account == null || mutable.value.account == account)
@@ -184,14 +268,14 @@ class HubRepository(private val context: Context,
                 origin=normalizeHub(endpoint)
                 fun canSwitch() = mutable.value.deliveries.none {it.pending} || (origin==api.origin && !mutable.value.authenticated)
                 require(canSwitch()) { "请先等待当前发送结束" }
-                val a=newApi(origin,vault,realtime && origin==HOME_LAN_HTTP_ORIGIN); mutable.update { it.copy(refreshing=true,error="") }
+                val a=newApi(origin,vault,smartTransport(origin,realtime)); mutable.update { it.copy(refreshing=true,error="") }
                 candidate=a
                 val me=a.connect(code)
                 // A send may have started while the other Hub was being checked.
                 require(canSwitch()) { "请先等待当前发送结束" }
-                val previous=api;api=a;wireRealtime(a);previous.close()
+                routes.disable();val previous=api;api=a;wireRealtime(a);previous.close()
                 prefs.edit().putString("endpoint",origin).apply {if(origin==HOME_LAN_HTTP_ORIGIN)putBoolean("lan-realtime",a.realtimeEnabled)}.apply()
-                adopt(a,me); mutable.update { it.copy(endpoint=origin,realtimeEnabled=a.realtimeEnabled,realtimeConnected=a.realtimeConnected) };syncWake.trySend(Unit); refreshNow(true); recoverDeliveries(); recoverImageUploads()
+                adopt(a,me); mutable.update { it.copy(endpoint=origin,autoRoute=false,realtimeEnabled=a.realtimeEnabled,realtimeConnected=a.realtimeConnected) };syncWake.trySend(Unit); refreshNow(true); recoverDeliveries(); recoverImageUploads()
                 succeeded=true
             } catch(e: CancellationException) { throw e }
             catch(e: Exception) {
@@ -204,11 +288,17 @@ class HubRepository(private val context: Context,
     fun logout() = scope.launch { connectionLock.withLock {
         try {
             require(mutable.value.deliveries.none { it.pending }) { "请先等待当前发送结束" }
-            val a=api; a.logout(); ViewerImages.clear(); db.put("last-account:${a.origin}","")
+            val a=api; a.logout(); routes.disable(); ViewerImages.clear(); db.put("last-account:${a.origin}","")
             mutable.update { HubUiState(endpoint=it.endpoint,theme=it.theme,reduceMotion=it.reduceMotion,chatFont=it.chatFont,ready=true,realtimeEnabled=it.realtimeEnabled) }
         } catch(e: Exception) { fail(e) }
     } }
-    fun visible(value: Boolean) { val resumed=value && !foreground;foreground=value;if(resumed)nextPrefetchAt=0;syncWake.trySend(Unit) }
+    fun visible(value: Boolean) {
+        val resumed=value && !foreground
+        foreground=value
+        if(resumed){nextPrefetchAt=0;inputAt=android.os.SystemClock.elapsedRealtime()}
+        if(!value)awayAt=android.os.SystemClock.elapsedRealtime()
+        syncWake.trySend(Unit)
+    }
     fun refresh() = scope.launch { if(!mutable.value.authenticated) authenticate(userInitiated=true) else refreshNow(visible=true); mutable.value.activeWorker.takeIf { it.isNotBlank() }?.let { loadWorker(it,ConversationLoad.MANUAL) } }
     private suspend fun refreshNow(wait: Boolean=false,visible: Boolean=wait) {
         if(wait) stateLock.lock() else if(!stateLock.tryLock()) return
@@ -217,6 +307,7 @@ class HubRepository(private val context: Context,
             if(!mutable.value.authenticated) return
             if(visible) mutable.update { it.copy(refreshing=true) }
             val data=a.request("/api/state"); if(!current(a,account)) return
+            linkBudget=data.optInt("linkBudget",0).coerceIn(0,2)
             val devices=data.arr("devices").objects().map { d ->
                 val observed=millis(d.obj("snapshot").str("observedAt"))
                 d.obj("snapshot").arr("workers").objects().forEach { w ->
@@ -228,7 +319,7 @@ class HubRepository(private val context: Context,
                 }; HubDevice.from(d)
             }
             db.put("state:$account",data.toString())
-            mutable.update { if(it.account==account && current(a)) it.withDevices(devices,System.currentTimeMillis()) else it }
+            mutable.update { if(it.account==account && current(a)) it.withDevices(devices,System.currentTimeMillis()).copy(linkBudget=linkBudget,linkUnits=data.optInt("linkUnits",-1)) else it }
             val s=mutable.value
             if(current(a,account)) {
                 val took=android.os.SystemClock.elapsedRealtime()-started
@@ -244,50 +335,81 @@ class HubRepository(private val context: Context,
                 flushDiagnostics(a,s)
             }
             stateFailures=0
-            if(foreground)scope.launch {warmAvatars()}
+            if(foreground && linkBudget<2)scope.launch {warmAvatars()}
         } catch(e:CancellationException) {throw e}
         catch(e: Exception) { if(current(a,account)){stateFailures=(stateFailures+1).coerceAtMost(5);diag(a,account,mutable.value.selected,"state",diagnosticCode(e),(e as? HubFailure)?.status?:0,android.os.SystemClock.elapsedRealtime()-started)};if(visible || e is HubFailure && e.status==401) fail(e,a) } finally { if(visible && current(a)) mutable.update { it.copy(refreshing=false) }; stateLock.unlock() }
     }
     fun selectDevice(id: String) {
         val s=mutable.value; if(s.devices.none { it.id==id }) return
         db.put("selected:${s.account}",id)
-        mutable.update { it.copy(selected=id,activeWorker="",messages=emptyList(),quota=QuotaPanelState(),usage=null,usageLoading=false,loadingWorker=false,workerLoadCompletedAt=0,avatarFiles=emptyMap()) }
+        mutable.update { it.copy(selected=id,activeWorker="",messages=emptyList(),history=ChatHistory(),quota=QuotaPanelState(),usage=null,usageLoading=false,loadingWorker=false,workerLoadCompletedAt=0,avatarFiles=emptyMap()) }
         avatarRetryAfter=0;scope.launch {warmAvatars()}
     }
     fun openWorker(id: String) {
         val s=mutable.value; if(s.workers.none { it.id==id }) return
-        db.put("visited:${conversationScope(s.account,s.selected,id)}",System.currentTimeMillis().toString())
-        mutable.update { it.copy(activeWorker=id,messages=emptyList(),error="",loadingWorker=false,workerLoadCompletedAt=0) }
+        val visitKey=conversationScope(s.account,s.selected,id)
+        val whenOpened=System.currentTimeMillis()
+        db.put("visited:$visitKey",whenOpened.toString())
+        val visits=recentVisits(habits[visitKey]?:db.get("visits:$visitKey"),whenOpened)
+        if(whenOpened-(visits.lastOrNull()?:0L)>30_000){
+            val encoded=(visits+whenOpened).takeLast(24).joinToString(",")
+            habits[visitKey]=encoded;db.put("visits:$visitKey",encoded)
+        }
+        val visit=visitIds.incrementAndGet()
+        mutable.update { it.copy(activeWorker=id,messages=emptyList(),history=ChatHistory(visit=visit),error="",loadingWorker=false,workerLoadCompletedAt=0) }
         scope.launch {
             cacheLock.withLock {
-                val cached=db.entries(conversationScope(s.account,s.selected,id))
-                mutable.update { if(it.account==s.account && it.selected==s.selected && it.activeWorker==id)it.copy(messages=cached) else it }
+                val cached=db.chatPage(visitKey)
+                mutable.update { if(it.account==s.account && it.selected==s.selected && it.activeWorker==id && it.history.visit==visit)
+                    it.copy(messages=appendWindow(it.messages,cached.rows),history=it.history.copy(before=cached.next)) else it }
             }
-            loadWorker(id,ConversationLoad.ENTER,s.account,s.selected)
+            if(mutable.value.history.visit==visit)loadWorker(id,ConversationLoad.ENTER,s.account,s.selected)
         }
         scope.launch {warmAvatars()}
     }
-    fun closeWorker() { mutable.update { it.copy(activeWorker="",messages=emptyList(),loadingWorker=false,workerLoadCompletedAt=0) } }
+    fun closeWorker() { mutable.update { it.copy(activeWorker="",messages=emptyList(),history=ChatHistory(),loadingWorker=false,workerLoadCompletedAt=0) } }
+    private fun HubUiState.sameChat(s:HubUiState) = account==s.account && selected==s.selected &&
+        sessionId==s.sessionId && activeWorker==s.activeWorker && history.visit==s.history.visit
+
     private suspend fun loadWorker(worker: String, reason: ConversationLoad, expectedAccount:String?=null, expectedDevice:String?=null) {
         val s=mutable.value; val a=api; val device=s.device ?: return
         if(expectedAccount!=null && expectedAccount!=s.account || expectedDevice!=null && expectedDevice!=device.id)return
         if(!s.authenticated || !device.online) return
         val key=conversationScope(s.account,device.id,worker); val lock=detailLocks.getOrPut(key) { Mutex() }
         if(reason.visibleFeedback) lock.lock() else if(!lock.tryLock()) return
-        val active={ current(a,s.account) && mutable.value.selected==device.id && mutable.value.activeWorker==worker }
+        fun currentSession()=current(a,s.account) && mutable.value.sessionId==s.sessionId && mutable.value.authenticated
+        fun active()=currentSession() && s.activeWorker==worker && mutable.value.sameChat(s)
         try {
-            if(reason.markRead && !active()) return
-            if(reason.visibleFeedback && active()) mutable.update { it.copy(loadingWorker=true,workerLoadCompletedAt=0) }
+            if(!currentSession() || reason.markRead && !active()) return
+            if(reason.visibleFeedback && active()) mutable.update { if(it.sameChat(s))it.copy(loadingWorker=true,workerLoadCompletedAt=0) else it }
             if(reason.markRead && active()) lastDetail=System.currentTimeMillis()
             savePreviewRecord(key,previewRecord(key).copy(attemptAt=System.currentTimeMillis()))
             val history=reason.markRead && device.supports("read-history-v1")
-            val body=json("worker" to worker).apply { if(history) put("readHistory",true) else put("preview",true) }
             val generation=db.cacheGeneration(s.account)
-            val result=a.command(device.id,"worker.detail",body,!reason.markRead)
-            if(!current(a,s.account)) return
+            val state=mutable.value.history
+            var paged=history && device.supports("history-pages-v1") && !state.legacy
+            suspend fun request()=a.command(device.id,"worker.detail",json("worker" to worker).apply {
+                if(history) put("readHistory",true) else put("preview",true)
+                if(paged) {
+                    put("page","head")
+                    if(state.revision.isNotEmpty() && reason!=ConversationLoad.MANUAL) put("base",state.revision)
+                }
+            },!reason.markRead)
+            val result=try { request() } catch(e:HubFailure) {
+                // A connector and its relay may be upgraded separately.
+                if(!paged || e.code !in listOf("UNKNOWN_FIELD","HISTORY_UNSUPPORTED") || !active())throw e
+                paged=false
+                mutable.update {if(it.sameChat(s))it.copy(history=it.history.copy(legacy=true,revision="",next="")) else it}
+                request()
+            }
+            if(!currentSession() || reason.markRead && !active())return
             val latest=mutable.value.devices.find {it.id==device.id}?:return
+            if(paged && (result.obj("worker").str("id")!=worker || result.str("revision").isEmpty())) throw IOException("会话分页响应无效")
+            val changes=detailEntries(result,preview=!history)
             cacheLock.withLock {
-                if(!db.mergeScoped(s.account,key,detailEntries(result,preview=!history),generation))return
+                if(!currentSession() || reason.markRead && !active())return
+                if(paged && result.str("deltaFrom").isNotEmpty() && result.str("deltaFrom")!=mutable.value.history.revision)return
+                if(!db.mergeScoped(s.account,key,changes,generation))return
                 val candidate=device.workers.find {it.id==worker}?.let {previewCandidate(device,it)}
                 val behind=detailBehindSnapshot(result,latest,worker)
                 val at=System.currentTimeMillis()
@@ -296,25 +418,107 @@ class HubRepository(private val context: Context,
                     detailVersions[key]=candidate.revision to at
                 } else savePreviewRecord(key,previewRecord(key).copy(fetchedAt=at,retryAt=at+10000))
                 if(active()) {
-                    val entries=db.entries(key)
-                    mutable.update { if(it.account==s.account && it.selected==device.id && it.activeWorker==worker)it.copy(messages=entries,loadingWorker=if(reason.visibleFeedback) false else it.loadingWorker,
+                    val rows=db.canonical(key,changes)
+                    mutable.update { if(it.sameChat(s))it.copy(messages=appendWindow(it.messages,rows),
+                        history=if(paged)it.history.head(result) else it.history,
+                        loadingWorker=if(reason.visibleFeedback) false else it.loadingWorker,
                         workerLoadCompletedAt=if(reason.visibleFeedback) System.currentTimeMillis() else it.workerLoadCompletedAt) else it }
                 }
             }
-            val read=result.obj("historyRead"); val revision=read.str("revision")
-            if(history && foreground && active() && read.str("token").isNotBlank() && read.optBoolean("unread") && readRevisions[key]!=revision && device.role in listOf("owner","operator")) {
-                val ack=a.command(device.id,"read.mark",json("worker" to worker,"tokens" to JSONArray(listOf(read.str("token")))))
-                if(!current(a,s.account)) return
-                readRevisions[key]=revision; readOverrides[key]=millis(ack.str("observedAt")) to ack.obj("worker")
+            if(history && foreground && active() && device.role in listOf("owner","operator"))
+                acknowledgeHistory(key,s,a,device,result.obj("historyRead"),generation,paged)
+        } catch(e:CancellationException) {throw e}
+        catch(e: Exception) {if(currentSession())savePreviewRecord(key,previewFailed(previewRecord(key),System.currentTimeMillis()));if(reason.visibleFeedback && active()) fail(e,a) else if(e is HubFailure && e.status==401 && currentSession()) fail(e,a) }
+        finally { lock.unlock(); if(reason.visibleFeedback && active()) mutable.update { if(it.sameChat(s))it.copy(loadingWorker=false) else it } }
+    }
+
+    private fun acknowledgeHistory(key:String,s:HubUiState,a:HubApi,device:HubDevice,read:JSONObject,generation:Long,compact:Boolean) {
+        val revision=read.str("revision");val token=read.str("token")
+        if(token.isEmpty() || revision.isEmpty() || !read.optBoolean("unread") || readRevisions[key]==revision)return
+        val worker=s.activeWorker
+        readLane.offer(key) {
+            fun valid()=current(a,s.account) && mutable.value.sameChat(s) && mutable.value.authenticated && db.cacheGeneration(s.account)==generation
+            try {
+                if(!foreground || !valid() || readRevisions[key]==revision)return@offer
+                val ack=a.command(device.id,"read.mark",json("worker" to worker,"tokens" to JSONArray(listOf(token))).apply {
+                    if(compact)put("compact",true)
+                })
+                if(!valid() || ack.arr("acknowledged").optString(0)!=revision)return@offer
+                readRevisions[key]=revision
+                // New relays push the authoritative snapshot; never zero a
+                // badge locally based on an older response or a guessed count.
+                val at=millis(ack.str("observedAt"))
+                val patch=ack.optJSONObject("worker")?:return@offer
+                if(patch.str("id")!=worker || at<=0)return@offer
+                readOverrides[key]=at to patch
                 mutable.update { ui ->
-                    if (ui.account != s.account || !current(a)) ui else ui.copy(devices = ui.devices.map { d ->
-                        if (d.id != device.id) d else d.patchWorker(worker) { applyReadCounts(it, ack.obj("worker")) }
+                    if(!ui.sameChat(s) || !current(a))ui else ui.copy(devices=ui.devices.map { d ->
+                        if(d.id!=device.id || millis(d.snapshot.str("observedAt"))>=at)d
+                        else d.patchWorker(worker) { applyReadCounts(it,patch) }
                     })
                 }
+            } catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                if(valid()){
+                    if(e is HubFailure && e.status==401)fail(e,a)
+                    else {detailVersions.remove(key);syncWake.trySend(Unit)}
+                }
             }
-        } catch(e:CancellationException) {throw e}
-        catch(e: Exception) {if(current(a,s.account))savePreviewRecord(key,previewFailed(previewRecord(key),System.currentTimeMillis()));if(reason.visibleFeedback && active()) fail(e,a) else if(e is HubFailure && e.status==401) fail(e,a) }
-        finally { lock.unlock(); if(reason.visibleFeedback && active()) mutable.update { it.copy(loadingWorker=false) } }
+        }
+    }
+
+    fun openMailbox() = scope.launch {
+        val s=mutable.value
+        if(s.activeWorker.isEmpty())return@launch
+        cacheLock.withLock {
+            if(!mutable.value.sameChat(s))return@withLock
+            val mail=db.mailbox(conversationScope(s.account,s.selected,s.activeWorker))
+            mutable.update {if(it.sameChat(s))it.copy(messages=appendWindow(it.messages,mail))else it}
+        }
+    }
+
+    fun loadOlder() = scope.launch {
+        val s=mutable.value;val a=api;val device=s.device?:return@launch
+        if(s.activeWorker.isBlank() || s.history.loading || !s.history.hasMore)return@launch
+        while(true) {
+            val ui=mutable.value
+            if(!ui.sameChat(s) || ui.history.loading || ui.history.before!=s.history.before || ui.history.next!=s.history.next)return@launch
+            if(mutable.compareAndSet(ui,ui.copy(history=ui.history.copy(loading=true,retry=false))))break
+        }
+        val key=conversationScope(s.account,device.id,s.activeWorker)
+        val generation=db.cacheGeneration(s.account)
+        fun valid()=current(a,s.account) && mutable.value.sameChat(s) && db.cacheGeneration(s.account)==generation
+        try {
+            val before=s.history.before
+            if(before!=null)cacheLock.withLock {
+                if(!valid())return@launch
+                val page=db.chatPage(key,before)
+                mutable.update {if(it.sameChat(s))it.copy(messages=appendWindow(it.messages,page.rows),
+                    history=it.history.copy(before=page.next)) else it}
+            }
+            val cursor=s.history.next
+            if(cursor.isEmpty() || !valid())return@launch
+            if(!s.authenticated || !device.online || !device.supports("history-pages-v1"))throw IOException("需要连接电脑才能加载历史")
+            val result=a.command(device.id,"worker.detail",json("worker" to s.activeWorker,"page" to cursor))
+            if(!valid())return@launch
+            require(result.obj("worker").str("id")==s.activeWorker && result.str("deltaFrom").isBlank() && result.has("next"))
+            val changes=detailEntries(result)
+            cacheLock.withLock {
+                if(!valid() || cursor!=mutable.value.history.next)return@launch
+                if(!db.mergeScoped(s.account,key,changes,generation))return@launch
+                val rows=db.canonical(key,changes)
+                mutable.update {if(it.sameChat(s))it.copy(messages=appendWindow(it.messages,rows),
+                    history=it.history.older(cursor,result)) else it}
+            }
+        } catch(e:CancellationException){throw e}
+        catch(e:Exception) {
+            if(valid()) {
+                if(e is HubFailure && e.status==401)fail(e,a)
+                mutable.update {if(it.sameChat(s))it.copy(history=it.history.copy(retry=true))else it}
+            }
+        } finally {
+            mutable.update {if(it.sameChat(s))it.copy(history=it.history.copy(loading=false))else it}
+        }
     }
     private fun previewRecord(key:String)=previewRecords.getOrPut(key) {runCatching {PreviewRecord.from(JSONObject(db.get("preview-state:$key")))}.getOrDefault(PreviewRecord())}
     private fun savePreviewRecord(key:String,record:PreviewRecord) {previewRecords[key]=record;db.put("preview-state:$key",record.toJson().toString())}
@@ -348,22 +552,26 @@ class HubRepository(private val context: Context,
         finally {avatarLock.unlock()}
     }
     private fun prefetch() {
+        val interval=previewInterval(phase(),linkBudget)?:return
+        val interest=mutableMapOf<String,Int>()
         val s=mutable.value;val device=s.device;val now=System.currentTimeMillis()
         if(!s.authenticated || device?.online!=true || stateFailures>0 || foreground && s.activeWorker.isNotBlank() || s.deliveries.any {it.pending} || now<nextPrefetchAt || !backgroundLock.tryLock()) return
         val records=HashMap<String,PreviewRecord>()
         val candidates=device.workers.mapNotNull {w->
-            val key=conversationScope(s.account,device.id,w.id);val record=previewRecord(key);val recent=db.get("visited:$key").isNotBlank()
-            if(w.rawUnread<=0 && !w.busy && !recent && record.fetchedAt==0L)null else {
+            val key=conversationScope(s.account,device.id,w.id);val record=previewRecord(key)
+            val recent=recentVisits(habits.getOrPut(key){db.get("visits:$key")},now).size
+            interest[w.id]=recent
+            if(w.rawUnread<=0 && !w.busy && recent==0 && record.fetchedAt==0L)null else {
                 val observed=previewObserved(record,now)
                 if(observed!=record)savePreviewRecord(key,observed)
                 records[w.id]=observed
-                previewCandidate(device,w,recent)
+                previewCandidate(device,w,recent>0)
             }
         }
-        val candidate=selectPreviewCandidate(candidates,records,now,foreground)
+        val candidate=selectPreviewCandidate(candidates,records,now,foreground,interest)
         if(candidate==null) {backgroundLock.unlock();return}
-        nextPrefetchAt=now+if(foreground)15000 else 60000
-        scope.launch {try {loadWorker(candidate.worker,ConversationLoad.PREFETCH,s.account,device.id)}finally {nextPrefetchAt=System.currentTimeMillis()+if(foreground)15000 else 60000;backgroundLock.unlock()}}
+        nextPrefetchAt=now+interval
+        scope.launch {try {loadWorker(candidate.worker,ConversationLoad.PREFETCH,s.account,device.id)}finally {nextPrefetchAt=System.currentTimeMillis()+interval;backgroundLock.unlock()}}
     }
     internal suspend fun controlQueued(t:QueueTarget,intent:String):String {
         val s=mutable.value;val a=api
@@ -784,7 +992,11 @@ class HubRepository(private val context: Context,
             cacheLock.withLock {
                 val key=conversationScope(s.account,source,recipient)
                 if(!db.mergeScoped(s.account,key,listOf(full),generation))return@launch
-                if(current(a,s.account) && mutable.value.selected==source && mutable.value.activeWorker==recipient) mutable.update { it.copy(messages=db.entries(key)) }
+                if(current(a,s.account) && mutable.value.selected==source && mutable.value.activeWorker==recipient) {
+                    val changed=db.canonical(key,listOf(full))
+                    mutable.update { if(it.selected==source && it.activeWorker==recipient && it.account==s.account)
+                        it.copy(messages=appendWindow(it.messages,changed))else it }
+                }
             }
         } catch(e: Exception) { fail(e,a) }
     }
@@ -803,7 +1015,8 @@ class HubRepository(private val context: Context,
             suspend fun merge(rows:List<MessageEntry>)=cacheLock.withLock {
                 require(selected()) {"账号已切换"}
                 require(db.mergeScoped(d.account,key,rows,generation)) {"缓存已清除，请重新打开记录"}
-                mutable.update {if(it.account==d.account && it.selected==d.device && it.activeWorker==d.worker)it.copy(messages=db.entries(key)) else it}
+                val changed=db.canonical(key,rows)
+                mutable.update {if(it.account==d.account && it.selected==d.device && it.activeWorker==d.worker)it.copy(messages=appendWindow(it.messages,changed)) else it}
             }
             val detail=a.command(d.device,"worker.detail",json("worker" to d.worker,"preview" to true))
             require(selected()) {"账号已切换"}
@@ -944,7 +1157,7 @@ class HubRepository(private val context: Context,
             val legacy=s.devices.flatMap {device->device.workers.flatMap {worker->
                 db.entries(conversationScope(s.account,device.id,worker.id)).flatMap {entry->runCatching {JSONArray(entry.attachments).objects().map {device.id to it.str("id")}}.getOrDefault(emptyList())}
             }}+db.deliveries(s.account).flatMap {d->runCatching {JSONObject(d.result).obj("request").arr("attachments").objects().map {d.device to it.str("id")}}.getOrDefault(emptyList())}
-            db.clearMessages(s.account,s.devices).forEach {key->previewRecords.remove(key);detailVersions.remove(key)}
+            db.clearMessages(s.account,s.devices).forEach {key->previewRecords.remove(key);detailVersions.remove(key);readRevisions.remove(key);readOverrides.remove(key)}
             try {
                 imageStore.clear(s.account)
                 previewStore.clear(s.account)
@@ -954,34 +1167,41 @@ class HubRepository(private val context: Context,
             } catch(_:Exception) {
                 mutable.update {if(it.account==s.account)it.copy(error="图片缓存未完全清除，请重试") else it}
             }
-            mutable.update {if(it.account==s.account)it.copy(messages=emptyList(),quota=QuotaPanelState(),imageCacheVersion=it.imageCacheVersion+1) else it}
+            mutable.update {if(it.account==s.account)it.copy(messages=emptyList(),history=ChatHistory(visit=visitIds.incrementAndGet()),quota=QuotaPanelState(),loadingWorker=false,imageCacheVersion=it.imageCacheVersion+1) else it}
         } }
     }
     fun replyDesktopApproval(deviceId: String, requestId: String, allow: Boolean, onDone: (String) -> Unit = {}) {
         val s = mutable.value
         val a = api
-        if (!s.authenticated || requestId.isBlank() || requestId in s.resolvingApprovals) return
-        mutable.update { it.copy(resolvingApprovals = it.resolvingApprovals + requestId) }
+        if(!s.authenticated || requestId.isBlank() || s.selected!=deviceId || s.activeApproval()?.requestId!=requestId) {
+            syncWake.trySend(Unit);onDone("该授权已变化，正在刷新");return
+        }
+        while(true) {
+            val cur=mutable.value
+            if(!current(a,s.account)||cur.sessionId!=s.sessionId||cur.selected!=deviceId || requestId in cur.resolvingApprovals)return
+            if(mutable.compareAndSet(cur,cur.copy(resolvingApprovals=cur.resolvingApprovals+requestId)))break
+        }
         scope.launch {
             val feedback = try {
                 val res = a.command(deviceId, "desktop.approval.reply", json("requestId" to requestId, "allow" to allow))
+                val resolved=approvalResult(res,requestId,allow)
                 mutable.update {
                     if (current(a, s.account)) it.copy(dismissedApprovals = (it.dismissedApprovals + requestId).toList().takeLast(32).toSet()) else it
                 }
-                if (res.optBoolean("resolved", true)) {
-                    if (allow) "已允许电脑端打开请求" else "已拒绝该请求"
+                if (resolved) {
+                    if (allow) "电脑已确认本次允许" else "电脑已确认本次拒绝"
                 } else {
                     "该确认已在电脑端处理或超时"
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                safeError(e)
+                "未确认电脑是否收到，请查看最新状态。"+safeError(e)
             } finally {
-                mutable.update { it.copy(resolvingApprovals = it.resolvingApprovals - requestId) }
+                mutable.update { if(current(a,s.account)) it.copy(resolvingApprovals = it.resolvingApprovals - requestId) else it }
                 syncWake.trySend(Unit)
             }
-            withContext(Dispatchers.Main) { onDone(feedback) }
+            withContext(Dispatchers.Main) { if(current(a,s.account))onDone(feedback) }
         }
     }
     fun dismissError() { mutable.update { it.copy(error="") } }

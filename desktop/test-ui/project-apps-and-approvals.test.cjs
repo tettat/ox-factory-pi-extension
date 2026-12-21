@@ -245,3 +245,19 @@ test('state controller queues custom in-app approval requests, supports remember
   assert.ok(ctrl.getSnapshot().notice && ctrl.getSnapshot().notice.text.includes('已自动通过'));
   ctrl.destroy();
 });
+
+test('mobile resolution only closes the matching dialog and never replays approval', async () => {
+  const env=makeBridge();
+  const ctrl=createDeskController({bridge:env.bridge});
+  await ctrl.init();
+  for (const requestId of ['a','b']) env.emitApproval({type:'request',name:'browser.claimOnce',requestId});
+  env.emitApproval({type:'closed',requestId:'stale'});
+  assert.equal(ctrl.getSnapshot().activeApproval.requestId,'a');
+  env.emitApproval({type:'closed',requestId:'a'});
+  env.emitApproval({type:'closed',requestId:'a'});
+  assert.equal(ctrl.getSnapshot().activeApproval.requestId,'b');
+  env.emitApproval({type:'closed',requestId:'b'});
+  assert.equal(ctrl.getSnapshot().activeApproval,null);
+  assert.equal(env.approvalReplies.length,0);
+  ctrl.destroy();
+});

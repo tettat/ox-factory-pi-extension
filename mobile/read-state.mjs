@@ -6,7 +6,7 @@ import { webJobReadFile, readWebJobReadState, jobEventCursor, buildWorkerJobUnre
 import { listMessages, markMessageRead } from '../comm.mjs';
 import { Fault, hash } from './protocol.mjs';
 
-export function createReadState({ workersDir, now = Date.now }) {
+export function createReadState({ workersDir, now = Date.now, cursorFor = jobEventCursor }) {
   // Deliberately process-local: after a Connector restart, fetch a fresh view.
   const secret = randomBytes(32);
   const histories = new Map();
@@ -16,11 +16,12 @@ export function createReadState({ workersDir, now = Date.now }) {
     const payload = Buffer.from(JSON.stringify({ ...data, revision, expiresAt: now() + 600000 })).toString('base64url');
     return { revision, ...(canMark ? { token: `${payload}.${sign(payload)}` } : {}) };
   }
-  function capture(jobs, messages, { worker, principalId, canMark }) {
+  function capture(jobs, messages, { worker, principalId, canMark }, historyOnly = false) {
     const entries = [];
-    const summary = buildWorkerJobUnreadSummary(workersDir, jobs).byJob;
-    const jobStates = new Map(jobs.map(job => {
-      const cursor = jobEventCursor(job), item = summary.get(job.id);
+    const summary = buildWorkerJobUnreadSummary(workersDir, jobs, cursorFor).byJob;
+    const jobStates = new Map(jobs.filter(j => !historyOnly || summary.get(j.id)?.unread).map(job => {
+      const item = summary.get(job.id);
+      const cursor = item?.unread ? { eventOffset: item.eventOffset, lastEventAt: item.lastUnreadAt } : cursorFor(job);
       // <= job.updatedAt disables the legacy desktop timestamp shortcut: even
       // an event appended before its job metadata update must remain unread.
       const readAt = new Date(Math.min(now(), Date.parse(job.updatedAt || job.createdAt) || 0)).toISOString();
@@ -29,7 +30,7 @@ export function createReadState({ workersDir, now = Date.now }) {
       if (state.unread) entries.push({ ...data, revision: state.revision });
       return [job.id, state];
     }));
-    const messageStates = new Map(messages.filter(m => m.from !== worker && (m.to === worker || m.to === '*')).map(m => {
+    const messageStates = new Map(messages.filter(m => (!historyOnly || !m.read) && m.from !== worker && (m.to === worker || m.to === '*')).map(m => {
       const data = { kind: 'message', id: m.id, worker, principalId }, state = { unread: !m.read, ...receipt(data, canMark) };
       if (state.unread) entries.push({ ...data, revision: state.revision });
       return [m.id, state];
@@ -38,7 +39,7 @@ export function createReadState({ workersDir, now = Date.now }) {
   }
   function captureHistory(jobs, messages, scope) {
     if (!scope.canMark) return null;
-    const { entries } = capture(jobs, messages, { ...scope, canMark: false });
+    const { entries } = capture(jobs, messages, { ...scope, canMark: false }, true);
     if (!entries.length) return { unread: false };
     for (const [id, value] of histories) if (value.expiresAt <= now()) histories.delete(id);
     const id = hash(JSON.stringify(entries));
@@ -50,9 +51,15 @@ export function createReadState({ workersDir, now = Date.now }) {
     // outside the phone's display window. Later events are never included.
     return { unread: true, ...receipt({ kind: 'history', id, worker: scope.worker, principalId: scope.principalId }, true) };
   }
-  function mark(tokens, { worker, principalId, jobs }) {
-    const messages = new Map(listMessages(workersDir, { worker, limit: 100000 }).filter(m => m.from !== worker).map(m => [m.id, m]));
+  function mark(tokens, { worker, principalId, jobs, belongs = () => true }) {
+    // A chat-only acknowledgement must not scan the whole mail journal.
+    let messages;
+    const hasMessage=id=>{
+      messages??=new Map(listMessages(workersDir, { worker, limit: 100000 }).filter(m => m.from !== worker).map(m => [m.id, m]));
+      return messages.has(id);
+    };
     const jobMap = new Map(jobs.filter(j => j.worker === worker).map(j => [j.id, j]));
+    const hasJob=id=>jobMap.has(id) && belongs(jobMap.get(id));
     // Check the whole batch before writing, including scope and expiration.
     const receipts = tokens.map(token => {
       const [payload, signature, extra] = token.split('.');
@@ -62,11 +69,11 @@ export function createReadState({ workersDir, now = Date.now }) {
       if (r.worker !== worker || r.principalId !== principalId || r.expiresAt <= now()) throw new Fault('READ_RECEIPT_EXPIRED_OR_SCOPE', 409);
       if (r.kind === 'history') {
         if (!histories.has(r.id) || histories.get(r.id).expiresAt <= now()) throw new Fault('READ_RECEIPT_EXPIRED_OR_SCOPE', 409);
-      } else if (r.kind === 'job' ? !jobMap.has(r.id) : r.kind !== 'message' || !messages.has(r.id)) throw new Fault('READ_TARGET_NOT_FOUND', 404);
+      } else if (r.kind === 'job' ? !hasJob(r.id) : r.kind !== 'message' || !hasMessage(r.id)) throw new Fault('READ_TARGET_NOT_FOUND', 404);
       return r;
     });
     const reads = readWebJobReadState(workersDir);
-    const entries = receipts.flatMap(r => r.kind === 'history' ? histories.get(r.id).entries.filter(e => e.kind === 'job' ? jobMap.has(e.id) : messages.has(e.id)) : [r]);
+    const entries = receipts.flatMap(r => r.kind === 'history' ? histories.get(r.id).entries.filter(e => e.kind === 'job' ? hasJob(e.id) : hasMessage(e.id)) : [r]);
     for (const r of entries) {
       if (r.kind === 'message') { markMessageRead(workersDir, { worker, messageId: r.id }); continue; }
       const previous = reads.get(r.id);

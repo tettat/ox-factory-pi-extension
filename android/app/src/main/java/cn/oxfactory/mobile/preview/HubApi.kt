@@ -56,6 +56,7 @@ class HubFailure(val status: Int, val code: String, val uncertain: Boolean = fal
     when {
         status == 401 && code=="PAIRING_INVALID_OR_EXPIRED" -> "密码或配对码无效，请检查后重试"
         status == 401 -> "登录已到期，请重新连接"
+        code == "LAN_NETWORK_CHANGED" -> "已离开受信任的局域网，请返回员工列表切换公网"
         code == "SESSION_UNSUPPORTED" -> "这台电脑或中转尚未更新会话功能"
         code == "SESSION_BUSY" -> "电脑正在处理上一条消息，请稍后再发"
         code == "SESSION_EMPTY_SOURCE" -> "还没有能带入独立提问的对话内容"
@@ -126,10 +127,23 @@ class HubApi(val origin: String, private val vault: CookieStorage, val realtimeE
     suspend fun waitRealtime(topic:String,since:Long,millis:Long) {
         if(realtime?.ready==true)realtime.awaitChange(topic,since,millis) else delay(if(realtimeEnabled)millis.coerceAtMost(3000) else millis)
     }
+    @Volatile private var toolsAt=0L
+    @Volatile internal var routeAllowed:()->Boolean = {true}
+    fun phase(name:String){realtime?.mode=name}
+    fun rest(){if(System.currentTimeMillis()-toolsAt>45_000)realtime?.sleepIfIdle()}
     fun close(){realtime?.close()}
     suspend fun request(path: String, body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
+        if(!routeAllowed())throw HubFailure(503,"LAN_NETWORK_CHANGED")
         require(path.startsWith("/api/") && !path.contains("..") && !path.contains("\\"))
-        if(path !in listOf("/api/login","/api/logout")) realtime?.request(path,body,csrf)?.let{return@withContext it}
+        if(path.startsWith("/api/device-tools/"))toolsAt=System.currentTimeMillis()
+        // Reads can fall back once. Never replay a possibly submitted mutation.
+        if(path !in listOf("/api/login","/api/logout") && (body==null || body.toString().length<512*1024)) {
+            try { realtime?.request(path,body,csrf)?.let{return@withContext it} }
+            catch(e:HubFailure) {
+                if(body!=null || e.code !in setOf("REALTIME_TIMEOUT","REALTIME_DISCONNECTED","STATE_REBASE"))throw e
+            }
+        }
+        if(!routeAllowed())throw HubFailure(503,"LAN_NETWORK_CHANGED")
         val builder = Request.Builder().url(origin + path).header("Origin",origin).header("Accept","application/json")
         if(body != null) {
             if(csrf.isNotBlank()) builder.header("x-ox-csrf",csrf)
@@ -138,6 +152,7 @@ class HubApi(val origin: String, private val vault: CookieStorage, val realtimeE
         val request=builder.build()
         repeat(2) { attempt ->
             try {
+                if(!routeAllowed())throw HubFailure(503,"LAN_NETWORK_CHANGED")
                 // A read recovery must REALLY open fresh, not pick a second
                 // stale idle socket from the same pool. Writes still run once.
                 return@withContext (if(body==null&&attempt==0)client else freshClient).newCall(request).execute().use { r ->
@@ -191,10 +206,10 @@ class HubApi(val origin: String, private val vault: CookieStorage, val realtimeE
         var command = initial; val end = System.currentTimeMillis()+maxMillis; var attempt=0
         while(command.str("state") !in listOf("done","failed")) {
             if(System.currentTimeMillis() > end) throw HubFailure(408,"TIMEOUT",true)
-            val seen=realtimeVersion("receipt")
-            // Read once before waiting: a receipt may precede the accepted RPC.
-            if(realtimeConnected) { command=receipt(command.str("id")); if(command.str("state") in listOf("done","failed"))break }
-            waitRealtime("receipt",seen,if(realtimeConnected)5000 else if(slowRead) usageReceiptDelay(attempt++) else 900); command = receipt(command.str("id"))
+            val id=command.str("id")
+            if(realtimeConnected)realtime?.awaitReceipt(id,if(attempt++==0)2400 else 5500)
+            else delay(if(slowRead) usageReceiptDelay(attempt++) else 900)
+            command=receipt(id)
         }
         val result = command.obj("result")
         if(command.str("state") == "failed" || !result.optBoolean("ok")) throw HubFailure(400,result.str("error","COMMAND_FAILED"),result.optBoolean("mayHaveExecuted"))
@@ -208,7 +223,14 @@ class HubApi(val origin: String, private val vault: CookieStorage, val realtimeE
         val observe=if(action in diagnosticActions)onDiagnosticCommand?.invoke(device,action,envelope.str("id")) else null
         val started=System.nanoTime()
         try {
-            return awaitReceipt(submit(envelope),slowRead=action=="usage.read").also {
+            val data=try {
+                awaitReceipt(submit(envelope),slowRead=action=="usage.read")
+            } catch(e:IOException) {
+                if(action!="desktop.approval.reply" || e is HubFailure && !e.uncertain && e.status<500)throw e
+                // A lost ACK isn't another vote. Look up exactly this command, never issue another POST.
+                awaitReceipt(receipt(envelope.str("id")),maxMillis=10000)
+            }
+            return data.also {
                 runCatching{observe?.invoke(null,(System.nanoTime()-started)/1_000_000)}
             }
         } catch(e:kotlinx.coroutines.CancellationException){throw e}

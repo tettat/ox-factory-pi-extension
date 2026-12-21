@@ -15,7 +15,7 @@ export function createBrowserRealtime({ origin, enabled, csrf, onEvent = () => {
       const done=ok=>{if(!settled){settled=true;clearTimeout(timer);resolve(ok);}};
       const timer=setTimeout(()=>{done(false);ws.close();},1800);
       ws.onmessage=e=>{
-        if(generation!==epoch)return;
+        if(generation!==epoch || socket!==ws)return;
         let v;try{v=JSON.parse(e.data);}catch{ws.close();return;}
         if(v.type==='ready'&&v.version===1){ready=true;done(true);event('connected');}
         else if(v.type==='event'&&['state','receipt'].includes(v.topic))event(v.topic);
@@ -32,7 +32,8 @@ export function createBrowserRealtime({ origin, enabled, csrf, onEvent = () => {
       const id=`browser_${++seq}`;
       return new Promise((resolve,reject)=>{
         if(pending.size>=32){reject(Error('RPC_BUSY'));return;}
-        const timer=setTimeout(()=>{pending.delete(id);reject(Error('REALTIME_TIMEOUT'));},30000);
+        const ws=socket;
+        const timer=setTimeout(()=>{pending.delete(id);reject(Error('REALTIME_TIMEOUT'));if(ws===socket)ws.close();},body===undefined?12000:30000);
         pending.set(id,{resolve,reject,timer});
         try{socket.send(JSON.stringify({id,path,method:body===undefined?'GET':'POST',...(body===undefined?{}:{body}),csrf:csrf()}));}
         catch(e){pending.delete(id);clearTimeout(timer);reject(e);}
@@ -42,6 +43,8 @@ export function createBrowserRealtime({ origin, enabled, csrf, onEvent = () => {
       if(version(topic)!==since)return;
       await new Promise(resolve=>{const done=()=>{if(version(topic)!==since){clearTimeout(timer);listeners.delete(done);resolve();}};const timer=setTimeout(()=>{listeners.delete(done);resolve();},ms);listeners.add(done);done();});
     },
-    close(){epoch++;socket?.close();ready=false;retryAt=0;},
+    close(){epoch++;const ws=socket;socket=null;ready=false;retryAt=0;
+      for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error('REALTIME_DISCONNECTED'));}
+      pending.clear();ws?.close();event('receipt');},
   };
 }

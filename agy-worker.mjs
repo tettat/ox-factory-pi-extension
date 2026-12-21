@@ -36,7 +36,7 @@ export function assertAgyWorkerBinding(worker) {
 }
 
 export async function runAgyWorkerStreaming({worker, task, project, cwd, additionalContext, attachments=[], attachmentMentions=[], signal,
-  agentDef, workersDir, onWorkerPatch, spawnImpl, preferAcp=false}, onEvent = () => {}) {
+  agentDef, workersDir, onWorkerPatch, spawnImpl, executionId, preferAcp=false}, onEvent = () => {}) {
   const id=assertAgyWorkerBinding(worker);
   const actualCwd=resolve(cwd || worker.agyCwd || process.cwd());
   if (id && !sameAgyCwd(actualCwd, worker.agyCwd)) throw Error("AGY 员工的会话绑定了原工作目录；请在该目录派活：" + worker.agyCwd);
@@ -53,7 +53,7 @@ export async function runAgyWorkerStreaming({worker, task, project, cwd, additio
   };
   let r;
   if(preferAcp) {
-    r=await runAgyAcp({workerId:worker.id,model:worker.model,thinking:worker.thinking,cwd:actualCwd,
+    r=await runAgyAcp({workerId:worker.id,executionId,model:worker.model,thinking:worker.thinking,cwd:actualCwd,
       conversationId:id,prompt,imagePrompt,signal,spawnImpl,onBinding:bind},onEvent);
     if(r.safeToFallback&&!imagePrompt){
       onEvent({type:"agy_acp_fallback",message:r.errorMessage});

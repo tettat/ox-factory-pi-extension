@@ -34,7 +34,7 @@ fun previewDue(record:PreviewRecord?,candidate:PreviewCandidate,now:Long):Boolea
 fun previewObserved(record:PreviewRecord,now:Long):PreviewRecord =
     if(record.queuedAt==0L && record.attemptAt==0L && record.fetchedAt==0L)record.copy(queuedAt=now) else record
 
-fun selectPreviewCandidate(candidates:List<PreviewCandidate>,records:Map<String,PreviewRecord>,now:Long,foreground:Boolean):PreviewCandidate? {
+fun selectPreviewCandidate(candidates:List<PreviewCandidate>,records:Map<String,PreviewRecord>,now:Long,foreground:Boolean,visits:Map<String,Int> = emptyMap()):PreviewCandidate? {
     val slot=if(foreground)15_000L else 60_000L
     fun record(c:PreviewCandidate)=records[c.worker] ?: PreviewRecord(queuedAt=now)
     fun score(c:PreviewCandidate):Long {
@@ -45,7 +45,7 @@ fun selectPreviewCandidate(candidates:List<PreviewCandidate>,records:Map<String,
         // Persisted first observation and last attempt make cold/quiet workers
         // age past repeated running heartbeats, without adding request slots.
         return served.coerceIn(0,now)+c.priority.coerceIn(0,4)*slot-
-            if(terminal)maxOf(60_000L,2*slot) else 0L
+            (if(terminal)maxOf(60_000L,2*slot) else 0L)-previewBoost(visits[c.worker]?:0)
     }
     return candidates.filter {previewDue(records[it.worker],it,now)}.minWithOrNull(
         compareBy<PreviewCandidate> {score(it)}
@@ -62,7 +62,7 @@ fun syncDelayMillis(foreground:Boolean,chatOpen:Boolean,failures:Int):Long {
     return minOf(120_000L,base*(1L shl failures.coerceIn(0,5)))
 }
 fun detailBehindSnapshot(detail:JSONObject,device:HubDevice,worker:String):Boolean {
-    val current=detail.arr("jobs").objects();val newest=current.maxOfOrNull {millis(it.str("createdAt"))}?:0
+    val current=(detail.optJSONArray("jobRevisions") ?: detail.arr("jobs")).objects();val newest=current.maxOfOrNull {millis(it.str("createdAt"))}?:0
     for(next in workerJobs(device,worker)) {
         val old=current.find {it.str("id")==next.str("id")}
         if(old==null) {if(millis(next.str("createdAt"))>newest)return true;continue}

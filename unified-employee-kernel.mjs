@@ -6,12 +6,13 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  readFileSync, rmdirSync, statSync, unlinkSync, watch, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { canSteerAgyAcp, steerAgyAcp } from './agy-acp.mjs';
+import { sameAgyCwd } from './agy-resume.mjs';
 import { makeAgyImagePrompt } from './agy-image-input.mjs';
 import { assertAgyWorkerBinding, resolveAgyHireModel, runAgyWorkerStreaming } from './agy-worker.mjs';
 import { runClaudeWorkerStreaming } from './claude-backend.mjs';
@@ -48,14 +49,15 @@ import {
 } from './task-board.mjs';
 import {
   acceptWorkerTaskRequest, claimWorkerTaskRequest, createWorkerTaskRequest,
-  failWorkerTaskRequest, listPendingWorkerTaskRequests,
+  failWorkerTaskRequest, listPendingWorkerTaskRequests, hasProcessingWorkerTasks, workerTaskRequestsFile,
   recoverStaleWorkerTaskRequests, reportWorkerTaskResult,
 } from './task-requests.mjs';
 import {
   acceptWebTalkJobControlRequest, acceptWebTalkRequest, claimWebTalkRequest,
   failWebTalkJobControlRequest, failWebTalkRequest,
-  listPendingWebTalkJobControlRequests, listPendingWebTalkRequests,
+  listPendingWebTalkJobControlRequests, listPendingWebTalkRequests, webTalkRequestsFile,
 } from './web-talk.mjs';
+import { emptyJournalPoll } from './empty-journal-poll.mjs';
 import { buildWorkerSystemPrompt, buildWorkerTaskPrompt } from './worker-prompts.mjs';
 import {
   getWorkerRegistrySnapshot, readWorkerOverrides, saveWorkerOverride,
@@ -346,7 +348,7 @@ function defaultBackends() {
         ...opts,
         preferAcp: process.env.OX_AGY_ACP !== '0',
       }, onEvent),
-      canSteer: (worker) => canSteerAgyAcp(worker.id),
+      canSteer: (worker, parent) => canSteerAgyAcp(worker.id, parent?.job.id),
       steer: async ({ worker, job, parent, workersDir, signal, onSent }) => {
         const imagePrompt = makeAgyImagePrompt({
           workersDir,
@@ -366,7 +368,7 @@ function defaultBackends() {
               attachmentMentions: job.attachmentMentions || [],
             });
           }
-        }, imagePrompt);
+        }, imagePrompt, parent?.job.id);
         return { exitCode: 0, output: `Steer accepted for active AGY session ${worker.agyConversationId || worker.id}` };
       },
     },
@@ -413,7 +415,50 @@ function defaultBackends() {
   };
 }
 
-export function createUnifiedEmployeeKernel({
+// The host owns these objects exactly once. A new policy is constructed
+// offline against the SAME lane objects. It must not enumerate orphan jobs,
+// reset the runtime marker, re-create AbortControllers or start another turn.
+export const dispatchABI = 1;
+export function createUnifiedEmployeeKernel(options = {}) {
+  const live = {
+    workers:new Map(), lanes:new Map(), ops:new Map(), jobs:new Map(), drains:new Set(),
+    current:null, closing:false, closed:false,
+  };
+  live.current=buildDispatch(options,live);
+  const host={};
+  for (const [k,v] of Object.entries(live.current.api)) {
+    host[k]=typeof v==='function' ? (...args)=>live.current.api[k](...args) : v;
+  }
+  // Only the local supervisor can prepare this change. Neither the API nor
+  // the control IPC allowlist exposes lifetime operations.
+  host.stageDispatch = mod => {
+    if (mod.dispatchABI!==dispatchABI || live.closing || live.closed) throw Error('Incompatible dispatch runtime');
+    const previous=live.current, next=mod.buildDispatch(options,live);
+    if(next.api.ownerInstanceId!==host.ownerInstanceId || next.api.workersDir!==host.workersDir ||
+       typeof next.pumpLane!=='function' || typeof next.stop!=='function' ||
+       Object.keys(previous.api).some(k=>typeof previous.api[k]!==typeof next.api[k])) {
+      throw Error('Incompatible dispatch API');
+    }
+    return () => {
+      // One synchronous commit, no await between fencing and switching.
+      // Never wait for an AI promise. Only reject during a journal transaction.
+      if(live.current!==previous || live.closing || live.closed || live.drains.size) throw Error('Dispatch transition busy');
+      if (live.started) {
+        try { next.start(); }
+        catch(err){ next.stop(); throw err; }
+      }
+      live.current=next;
+      previous.stop();
+    };
+  };
+  host.activateDispatch = () => {
+    if(!live.started) { live.current.start(); live.started=true; }
+  };
+  if(!options.deferDispatch) host.activateDispatch();
+  return host;
+}
+
+export function buildDispatch({
   workersDir,
   allowedWorkers = '*',
   workers: initialWorkersMap = null,
@@ -426,27 +471,22 @@ export function createUnifiedEmployeeKernel({
   hubSyncIntervalMs = 30_000,
   injectUnreadInbox = true,
   acquireResourceSlot = acquireResources,
-} = {}) {
+}, live) {
   const dir = resolve(workersDir);
   mkdirSync(dir, { recursive: true });
   const scopeLabel = allowedWorkers === '*' ? '*' : Array.isArray(allowedWorkers) ? allowedWorkers.join(',') : String(allowedWorkers);
   const lockFile = join(dir, 'unified-kernel.lock');
-  const lockFd = lockUnifiedKernel(lockFile, scopeLabel);
-  const ownerInstanceId = `uk_${process.pid}_${randomUUID().slice(0, 8)}`;
+  const lockFd = live.lockFd ??= lockUnifiedKernel(lockFile, scopeLabel);
+  const ownerInstanceId = live.ownerInstanceId ??= `uk_${process.pid}_${randomUUID().slice(0, 8)}`;
 
   const allowedSet = allowedWorkers === '*'
     ? null
     : new Set((Array.isArray(allowedWorkers) ? allowedWorkers : [allowedWorkers]).map(s => String(s || '').trim()).filter(Boolean));
 
-  const runtimeWorkers = new Map();
-  const lanes = new Map();
-  const opIndex = new Map(); // operationId -> { workerId, job }
-  const jobToOp = new Map(); // jobId -> operationId
-  let closing = false;
-  let closed = false;
-  let polling = { talk: false, control: false, tasks: false, switches: false };
-  const inFlightDrains = new Set();
+  const {workers:runtimeWorkers,lanes,ops:opIndex,jobs:jobToOp,drains:inFlightDrains} = live;
+  const polling = { talk: false, control: false, tasks: false, switches: false };
   const timers = [];
+  const policy = { pumpLane, start, stop };
 
   const mergedBackends = { ...defaultBackends() };
   for (const [k, v] of Object.entries(customBackends || {})) {
@@ -537,8 +577,8 @@ export function createUnifiedEmployeeKernel({
     return lane;
   }
 
-  // Initial load & reconcile non-terminal orphaned jobs from prior crashes
-  try {
+  // Cold start only. Upgrade is NOT a crash-recovery event.
+  if (!live.current) try {
     verifyOwnership();
     loadWorkersFromSource();
     for (const j of listHealthyJobs(dir, { limit: 100000 })) {
@@ -666,13 +706,16 @@ export function createUnifiedEmployeeKernel({
   }
 
   function startItem(lane, item, asSteer) {
-    const worker = getWorker(lane.workerId);
+    // A running turn keeps its original adapter, live worker and job id. A
+    // roster refresh or a new generation must never retarget its input.
+    const parent = lane.running;
+    const worker = asSteer ? parent?.worker : getWorker(lane.workerId);
     if (!worker) {
       finishJob(item.job, 'failed', { errorMessage: `员工 ${lane.workerId} 不存在` });
       return;
     }
     const backendName = worker.backend || 'pi';
-    const backend = mergedBackends[backendName];
+    const backend = asSteer ? parent?.adapter : mergedBackends[backendName];
     if (!backend || typeof backend.run !== 'function') {
       finishJob(item.job, 'failed', { errorMessage: `不支持的员工后端: ${backendName}` });
       return;
@@ -680,7 +723,8 @@ export function createUnifiedEmployeeKernel({
 
     const { controller, meta = {} } = item;
     let job = item.job;
-    const parent = lane.running;
+    item.worker = worker;
+    item.adapter = backend;
     if (asSteer) lane.followups.set(job.id, item);
     else lane.running = item;
 
@@ -725,6 +769,10 @@ export function createUnifiedEmployeeKernel({
         // the thread or the completed result. Never infer this from a prompt.
         item.job = updateJob(item.job, { codexThreadId: ev.threadId, codexTurnId: ev.turnId });
       }
+      if (ev.type==='agy_session' && ev.sessionId && worker.agyConversationId===ev.sessionId) {
+        if (item.job.agyConversationId!==ev.sessionId)
+          item.job=updateJob(item.job,{agyConversationId:ev.sessionId});
+      }
       if (ev.type === 'agy_acp_ready' || ev.type === 'codex_turn') {
         queueMicrotask(() => pumpLane(lane));
       }
@@ -742,7 +790,17 @@ export function createUnifiedEmployeeKernel({
       if (controller.signal.aborted) return { exitCode: 1, errorMessage: '任务已取消' };
       verifyOwnership(worker.id);
 
+      if (item.expectedAgy && (backendName!=='agy' ||
+          worker.agyConversationId!==item.expectedAgy.id ||
+          !sameAgyCwd(worker.agyCwd,item.expectedAgy.cwd) ||
+          worker.model!==item.expectedAgy.model || worker.thinking!==item.expectedAgy.thinking)) {
+        throw Error('排队期间 AGY 绑定改变，原任务未改投');
+      }
+      if (backendName === 'agy') checkAgyIdentity(worker);
       if (asSteer) {
+        if (lane.running!==parent || (item.boundTurn && parent.job.id!==item.boundTurn)) {
+          throw Error('原任务已结束，未改投其他会话');
+        }
         if (typeof backend.steer !== 'function') {
           throw new Error(`后端 ${backendName} 不支持运行中插话`);
         }
@@ -765,6 +823,7 @@ export function createUnifiedEmployeeKernel({
         : () => {};
       try {
         verifyOwnership(worker.id);
+        if (backendName==='agy') checkAgyIdentity(worker);
         const isMaintenance = item.job.kind === 'maintenance';
         const handoff = !isMaintenance ? worker.modelSwitchHandoff : null;
         // Inject unread incoming comm messages on normal turns (never on maintenance handoffs).
@@ -812,7 +871,16 @@ export function createUnifiedEmployeeKernel({
           attachmentMentions,
           signal: controller.signal,
           workersDir: dir,
-          onWorkerPatch: (patch) => patchWorker(worker.id, patch),
+          executionId: item.job.id,
+          onWorkerPatch: patch => {
+            // The live object can be older than the current registry projection.
+            // Reflect a newly negotiated session on that object as well.
+            if (patch.agyConversationId) checkAgyIdentity(worker, patch.agyConversationId);
+            patchWorker(worker.id, patch);
+            for (const [k,v] of Object.entries(patch)) {
+              if (v===undefined) delete worker[k]; else worker[k]=v;
+            }
+          },
         }, emit);
 
         if (res?.exitCode === 0) {
@@ -843,7 +911,7 @@ export function createUnifiedEmployeeKernel({
       if (asSteer) lane.followups.delete(item.job.id);
       else lane.running = null;
       lane.unsettled.delete(item.job.id);
-      if (closing || closed) return;
+      if (live.closing || live.closed) return;
       if (lane.modelHandoffBarrier === item.job.id) {
         void drainModelSwitches().finally(() => {
           if (lane.modelHandoffBarrier === item.job.id
@@ -861,8 +929,32 @@ export function createUnifiedEmployeeKernel({
     void promise.catch(() => {});
   }
 
+  function checkAgyIdentity(worker, sid=worker.agyConversationId) {
+    const current=runtimeWorkers.get(worker.id);
+    if (!current || current.backend!=='agy' || current.model!==worker.model ||
+        current.thinking!==worker.thinking || current.agyConversationId!==worker.agyConversationId ||
+        (worker.agyCwd && !sameAgyCwd(worker.agyCwd,current.agyCwd))) {
+      throw Error('AGY 绑定已变化，拒绝改投其他会话');
+    }
+    if (!sid) return;
+    const conflict=w=>w && w.id!==worker.id && w.agyConversationId?.toLowerCase()===sid.toLowerCase();
+    if ([...runtimeWorkers.values()].some(conflict) ||
+        [...lanes.values()].some(l=>conflict(l.running?.worker))) {
+      throw Error('AGY 会话归属冲突，未投递');
+    }
+  }
+
   function pumpLane(lane) {
-    if (closing || closed || !lane || !lane.pending.length) return;
+    if (live.current!==policy) return live.current.pumpLane(lane);
+    if (live.closing || live.closed || !lane || !lane.pending.length) return;
+    // A steer explicitly bound to an AGY turn must not fall through to a
+    // new prompt when the old turn ends before the pipe is ready.
+    for (const x of [...lane.pending]) {
+      if (x.boundTurn && x.boundTurn!==lane.running?.job.id) {
+        lane.pending.splice(lane.pending.indexOf(x),1);
+        abortQueuedItem(x,'原 AGY 任务已结束，未重发插话');
+      }
+    }
     if (lane.modelHandoffBarrier) {
       // While a handoff barrier is active, never start or steer ordinary user tasks.
       if (!lane.running && !lane.followups.size) {
@@ -878,9 +970,8 @@ export function createUnifiedEmployeeKernel({
       return;
     }
     if (!lane.running) return;
-    const worker = getWorker(lane.workerId);
-    const backend = mergedBackends[worker?.backend || 'pi'];
-    if (!worker || typeof backend?.canSteer !== 'function' || !backend.canSteer(worker)) return;
+    const { worker, adapter:backend } = lane.running;
+    if (!worker || typeof backend?.canSteer !== 'function' || !backend.canSteer(worker,lane.running)) return;
     for (let i = 0; i < lane.pending.length;) {
       if (lane.pending[i].mode !== 'steer') { i++; continue; }
       const item = lane.pending.splice(i, 1)[0];
@@ -902,7 +993,7 @@ export function createUnifiedEmployeeKernel({
     priority = false,
     meta = {},
   }) {
-    if (closing || closed) throw new Error('统一内核已关闭');
+    if (live.closing || live.closed) throw new Error('统一内核已关闭');
     verifyOwnership(workerId);
     const worker = getWorker(workerId);
     if (!worker) throw new Error(`未找到本机托管员工: ${workerId}`);
@@ -973,6 +1064,10 @@ export function createUnifiedEmployeeKernel({
       jobToOp.set(job.id, opId);
     }
     const queueEntry = { job, mode: normalizedMode, controller: new AbortController(), meta };
+    if (worker.backend==='agy' && worker.agyConversationId && !lane.modelHandoffBarrier) {
+      queueEntry.expectedAgy={id:worker.agyConversationId,cwd:worker.agyCwd,model:worker.model,thinking:worker.thinking};
+    }
+    if (normalizedMode==='steer' && lane.running?.worker.backend==='agy') queueEntry.boundTurn=lane.running.job.id;
     if (priority) lane.pending.unshift(queueEntry);
     else lane.pending.push(queueEntry);
     pumpLane(lane);
@@ -1041,6 +1136,7 @@ export function createUnifiedEmployeeKernel({
       return { ok: true, status: 'already-steer', jobId: item.job.id, message: '该任务已处于插话优先模式' };
     }
     item.mode = 'steer';
+    if (lane.running?.worker.backend==='agy') item.boundTurn=lane.running.job.id;
     item.job = updateJob(item.job, { deliveryMode: 'steer' });
     if (item.job.operationId) opIndex.set(item.job.operationId, { workerId: loc.workerId, job: item.job });
     pumpLane(lane);
@@ -1063,18 +1159,20 @@ export function createUnifiedEmployeeKernel({
 
   function trackDrain(promise) {
     inFlightDrains.add(promise);
-    promise.finally(() => inFlightDrains.delete(promise));
+    const settled = () => inFlightDrains.delete(promise);
+    promise.then(settled, settled);
     return promise;
   }
 
   function drainModelSwitches() {
-    if (closing || closed || polling.switches) return Promise.resolve();
+    if (live.current!==policy) return live.current.api.drainModelSwitches();
+    if (live.closing || live.closed || polling.switches) return Promise.resolve();
     polling.switches = true;
     return trackDrain((async () => {
     try {
       const managedSwitches = pendingModelSwitches(dir).filter(r => Boolean(getWorker(r.worker))).slice(0, 20);
       for (const req of managedSwitches) {
-        if (closing || closed) break;
+        if (live.closing || live.closed) break;
         const worker = getWorker(req.worker);
         if (!worker || !ownsDispatch(worker.id)) continue;
         if (laneBusyForSwitch(worker.id, req.summaryJobId || null)) continue;
@@ -1156,7 +1254,7 @@ export function createUnifiedEmployeeKernel({
               if (!created?.threadId || !created.serverUrl || created.model !== req.model) {
                 throw new Error('未能绑定目标 Codex 会话，未切换');
               }
-              if (closing || closed || !ownsDispatch(worker.id) || laneBusyForSwitch(worker.id, req.summaryJobId)) continue;
+              if (live.closing || live.closed || !ownsDispatch(worker.id) || laneBusyForSwitch(worker.id, req.summaryJobId)) continue;
               Object.assign(patch, {
                 codexThreadId: created.threadId,
                 codexServerUrl: created.serverUrl,
@@ -1192,16 +1290,20 @@ export function createUnifiedEmployeeKernel({
     })());
   }
 
-  function drainWebTalkRequests() {
-    if (closing || closed || polling.talk) return Promise.resolve();
+  const scheduled=Symbol('scheduled');
+  const pollTalk=emptyJournalPoll(webTalkRequestsFile(dir));
+  const pollTasks=emptyJournalPoll(workerTaskRequestsFile(dir));
+  function drainWebTalkRequests(mode) {
+    if (live.closing || live.closed || polling.talk) return Promise.resolve();
     polling.talk = true;
     return trackDrain((async () => {
     try {
-      const pending = listPendingWebTalkRequests(dir, { limit: 10000 })
+      const readTalk=()=>listPendingWebTalkRequests(dir, { limit: 10000 });
+      const pending = (mode===scheduled ? pollTalk(readTalk) : readTalk())
         .filter(req => Boolean(getWorker(req.worker)))
         .slice(0, 30);
       for (const req of pending) {
-        if (closing || closed) break;
+        if (live.closing || live.closed) break;
         if (!ownsDispatch(req.worker)) continue;
         const claimed = claimWebTalkRequest(dir, { requestId: req.id, claimedBy: `unified:${process.pid}` });
         if (!claimed) continue;
@@ -1236,7 +1338,7 @@ export function createUnifiedEmployeeKernel({
   }
 
   function drainWebTalkJobControls() {
-    if (closing || closed || polling.control) return Promise.resolve();
+    if (live.closing || live.closed || polling.control) return Promise.resolve();
     polling.control = true;
     return trackDrain((async () => {
     try {
@@ -1244,7 +1346,7 @@ export function createUnifiedEmployeeKernel({
         .filter(req => !req.worker || Boolean(getWorker(req.worker)))
         .slice(0, 30);
       for (const req of pending) {
-        if (closing || closed) break;
+        if (live.closing || live.closed) break;
         if (!ownsDispatch(req.worker || null)) continue;
         try {
           if (req.action === 'cancel' || req.action === 'cancel-queued') {
@@ -1285,17 +1387,26 @@ export function createUnifiedEmployeeKernel({
     })());
   }
 
-  function drainWorkerTaskRequests() {
-    if (closing || closed || polling.tasks) return Promise.resolve();
+  function drainWorkerTaskRequests(mode) {
+    if (live.closing || live.closed || polling.tasks) return Promise.resolve();
     polling.tasks = true;
     return trackDrain((async () => {
     try {
-      if (ownsDispatch()) recoverStaleWorkerTaskRequests(dir, { recoveredBy: `unified:${process.pid}` });
-      const pending = listPendingWorkerTaskRequests(dir, { limit: 10000 })
+      const authoritative = () => {
+        if (ownsDispatch()) recoverStaleWorkerTaskRequests(dir, { recoveredBy: `unified:${process.pid}` });
+        return listPendingWorkerTaskRequests(dir, {limit:10000});
+      };
+      // A processing task can time out without any file event. Never mark
+      // that queue quiet, even when this process doesn't currently own it.
+      let processing=false;
+      const pending = (mode===scheduled ? pollTasks(()=>{
+        processing = hasProcessingWorkerTasks(dir);
+        return processing ? authoritative() : listPendingWorkerTaskRequests(dir, { limit: 10000 });
+      },rows=>!processing&&!rows.length) : authoritative())
         .filter(req => Boolean(getWorker(String(req.to || '').trim())))
         .slice(0, 20);
       for (const req of pending) {
-        if (closing || closed) break;
+        if (live.closing || live.closed) break;
         const target = String(req.to || '').trim();
         if (!ownsDispatch(target)) continue;
         const claimed = claimWorkerTaskRequest(dir, { requestId: req.id, claimedBy: `unified:${process.pid}` });
@@ -1366,10 +1477,10 @@ export function createUnifiedEmployeeKernel({
     })());
   }
 
-  async function drainAll() {
-    await drainWebTalkRequests();
+  async function drainAll(mode) {
+    await drainWebTalkRequests(mode);
     await drainWebTalkJobControls();
-    await drainWorkerTaskRequests();
+    await drainWorkerTaskRequests(mode);
     await drainModelSwitches();
   }
 
@@ -1403,13 +1514,30 @@ export function createUnifiedEmployeeKernel({
     return mergeHubWorkers(local, hubResult);
   }
 
-  if (enablePollers && pollIntervalMs > 0) {
-    const pollTimer = setInterval(() => { void drainAll(); }, pollIntervalMs);
+  let wakeTimer, watcher;
+  function start() {
+    if (!enablePollers || pollIntervalMs <= 0) return;
+    // These are hints, never claims. The normal drain still checks the fence,
+    // permissions and per-request lock. Keep polling even on watch loss.
+    const poll = () => {
+      if (live.current===policy && !live.closing && !live.closed) void drainAll(scheduled).catch(e =>
+        console.warn('Queue scan failed; retrying on next poll', e?.code || 'IO_ERROR'));
+    };
+    const pollTimer = setInterval(poll, pollIntervalMs);
+    try {
+      const journals = new Set(['web-talk-requests.jsonl', 'worker-task-requests.jsonl', 'web-talk-job-controls.jsonl']);
+      watcher = watch(dir, { persistent: false }, (_, name) => {
+        if (live.current!==policy || live.closing || live.closed || wakeTimer || (name && !journals.has(name))) return;
+        wakeTimer = setTimeout(() => { wakeTimer = null; poll(); }, 20);
+        wakeTimer.unref?.();
+      });
+      watcher.on('error', () => watcher.close());
+    } catch { /* pollTimer remains authoritative on unsupported filesystems */ }
     pollTimer.unref?.();
     timers.push(pollTimer);
     if (hubSyncIntervalMs > 0) {
       const hubTimer = setInterval(() => {
-        if (!ownsDispatch()) return;
+        if (live.current!==policy || !ownsDispatch()) return;
         void syncLocalFactory(dir, listLocalWorkers()).catch(() => {});
       }, hubSyncIntervalMs);
       hubTimer.unref?.();
@@ -1417,7 +1545,14 @@ export function createUnifiedEmployeeKernel({
     }
   }
 
-  return {
+  function stop() {
+    watcher?.close();
+    clearTimeout(wakeTimer);
+    for (const timer of timers) clearInterval(timer);
+    timers.length=0;
+  }
+
+  policy.api = {
     workersDir: dir,
     ownerInstanceId,
     listWorkers: listLocalWorkers,
@@ -1524,7 +1659,7 @@ export function createUnifiedEmployeeKernel({
         const j = this.status(operationId);
         if (!j) return null;
         if (isTerminalJob(j)) return j;
-        if (closed) throw new Error('统一内核已关闭，任务尚未完成');
+        if (live.closed) throw new Error('统一内核已关闭，任务尚未完成');
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error(`等待任务超时: ${operationId}`);
         const lane = lanes.get(j.worker);
@@ -1542,7 +1677,7 @@ export function createUnifiedEmployeeKernel({
       }
     },
     async close({ force = false } = {}) {
-      if (closed) return;
+      if (live.closed) return;
       if (!force) {
         for (const lane of lanes.values()) {
           if (lane.running || lane.followups.size || lane.pending.length) {
@@ -1550,9 +1685,8 @@ export function createUnifiedEmployeeKernel({
           }
         }
       }
-      closing = true;
-      for (const t of timers) clearInterval(t);
-      timers.length = 0;
+      live.closing = true;
+      stop();
       if (force) {
         for (const lane of lanes.values()) {
           while (lane.pending.length) {
@@ -1574,7 +1708,7 @@ export function createUnifiedEmployeeKernel({
           }
         }
       }
-      closed = true;
+      live.closed = true;
       // Remove queue-steer-runtime marker only if we own it.
       try {
         const markerFile = join(dir, 'queue-steer-runtime.json');
@@ -1585,4 +1719,5 @@ export function createUnifiedEmployeeKernel({
       try { unlinkSync(lockFile); } catch {}
     },
   };
+  return policy;
 }

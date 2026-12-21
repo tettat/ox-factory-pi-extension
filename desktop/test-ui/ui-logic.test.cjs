@@ -2306,7 +2306,11 @@ test('files.scope validates existing root before + Local Files and ui.tab.open{k
   assert.equal(pickCalls, 1);
   assert.equal(snap.activeTabId, 'workbench', 'cancelled ui.tab.open{kind:files} must stay on current tab');
   assert.equal(snap.tabs.some(t => t.kind === 'files'), false, 'cancelled ui.tab.open{kind:files} must NOT create empty shell tab');
-  assert.deepEqual(replies.at(-1), { requestId: 'f-cancel', ok: false }, 'unauthorized/cancelled ui.tab.open{kind:files} must reply ok:false');
+  assert.deepEqual(
+    replies.at(-1),
+    { requestId: 'f-cancel', ok: false, errorCode: 'cancelled', errorMessage: '未选择本地目录。' },
+    'unauthorized/cancelled ui.tab.open{kind:files} must reply ok:false with real cancelled error'
+  );
 
   // 2. ui.tab.open{kind:'files'} when user approves pickFolder -> opens Files tab, lists entries, replies ok:true
   nextPickResult = { rootId: 'root-v1', label: '主仓库' };

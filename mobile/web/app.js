@@ -94,15 +94,21 @@ function clearPrivateBrowserState() {
 const fastPreference = new URLSearchParams(location.search).get('transport');
 if(fastPreference === 'ws' || fastPreference === 'http') UI.write(localStore, 'ox-lan-realtime', fastPreference);
 const fastLan = /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(location.hostname) && UI.read(localStore,'ox-lan-realtime','http') === 'ws';
-let fastRefresh;
-const realtime = createBrowserRealtime({origin:location.origin,enabled:fastLan,csrf:()=>me?.csrf || '',onEvent:topic=>{
-  if(['state','connected','disconnected'].includes(topic)) {clearTimeout(fastRefresh);fastRefresh=setTimeout(()=>{if(me){void refresh();if(!document.hidden)void refreshDetail({ifStale:true});}},100);}
+const smartCloud = document.querySelector('meta[name="ox-realtime"]')?.content === 'smart-v1' && location.protocol==='https:' && fastPreference!=='http';
+const fastLink = fastLan || smartCloud;
+let fastRefresh, linkBudget=0, inputAt=Date.now(), hiddenAt=document.hidden?Date.now():0;
+if(smartCloud) for (const key of ['pointerdown','keydown','touchstart']) document.addEventListener(key,()=>{inputAt=Date.now();},{passive:true});
+if(smartCloud) document.addEventListener('visibilitychange',()=>{hiddenAt=document.hidden?Date.now():0;if(!hiddenAt)inputAt=Date.now();});
+const realtime = createBrowserRealtime({origin:location.origin,enabled:fastLink,csrf:()=>me?.csrf || '',onEvent:topic=>{
+  if(!document.hidden && !fastRefresh && ['state','connected','disconnected'].includes(topic)) {
+    fastRefresh=setTimeout(()=>{fastRefresh=null;if(me&&!document.hidden){void refresh();void refreshDetail({ifStale:true});}},160);
+  }
 }});
 async function api(path, body) {
   if (deploymentPending) { backendIssue = errors.HUB_NOT_CONFIGURED; connection(); throw Object.assign(Error(backendIssue), { code: 'HUB_NOT_CONFIGURED' }); }
   const session = me, changed = () => Object.assign(Error('手机会话已切换，原操作不再继续'), { code: 'SESSION_CHANGED' });
   let response;
-  try { response = (fastLan ? await realtime.request(path,body) : null) || await fetch(path, { method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: body === undefined ? {} : { 'content-type': 'application/json', 'x-ox-csrf': me?.csrf || '' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(30000) }); }
+  try { response = (fastLink && !['/api/login','/api/logout'].includes(path) && (body===undefined || JSON.stringify(body).length<524288) ? await realtime.request(path,body) : null) || await fetch(path, { method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', headers: body === undefined ? {} : { 'content-type': 'application/json', 'x-ox-csrf': me?.csrf || '' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(30000) }); }
   catch { if (me !== session) throw changed(); online = false; connection(); throw Error('网络未连接；已提交操作可能尚待确认，请勿重复派活'); }
   if (me !== session) throw changed();
   let result;
@@ -181,6 +187,7 @@ async function refresh({ force = false } = {}) {
   if (!me || polling) return; const session = me; polling = true; connection();
   try {
     const next = await api('/api/state'); if (me !== session) return;
+    linkBudget=Number(next.linkBudget)||0;
     if (!Array.isArray(next.devices) || !Array.isArray(next.commands)) throw Error('工厂目录格式异常');
     for (const d of next.devices) for (const w of d.snapshot?.workers || []) applyWorkerOverrides(d, w);
     for (const d of next.devices) for (const job of d.snapshot?.jobs || []) {
@@ -682,7 +689,8 @@ async function refreshDetail({ worker = openedWorker, deviceId = selected, backg
 }
 function prefetchConversations() {
   // Only spare capacity: foreground chat/sends must never queue behind warming.
-  if (!me || !online || backendIssue || deliveryTasks.size || openedWorker || prefetchNextAt > Date.now()) return;
+  if (!me || !online || backendIssue || deliveryTasks.size || openedWorker || prefetchNextAt > Date.now() ||
+      (smartCloud && (document.hidden || linkBudget>=2 || Date.now()-inputAt>60000))) return;
   const session = me, generation = cacheEpoch;
   const tracked = [...prefetchRecords.keys()].map(key => JSON.stringify(JSON.parse(key).slice(1)));
   for (const candidate of Prefetch.conversationCandidates(state.devices, { selected, openedWorker, favorites, recent, tracked })) {
@@ -696,7 +704,7 @@ function prefetchConversations() {
         if (session !== me || generation !== cacheEpoch || !Prefetch.prefetchDue(prefetchRecords.get(key), candidate)) return;
         prefetchNextAt = Date.now() + 15000;
         const ok = await refreshDetail({ worker: candidate.worker, deviceId: candidate.deviceId, background: true });
-        prefetchNextAt = Date.now() + (ok ? 15000 : 60000);
+        prefetchNextAt = Date.now() + (ok && linkBudget===0 ? 15000 : 60000);
       } finally { prefetchTasks.delete(key); prefetchConversations(); }
     })();
   }
@@ -1100,10 +1108,13 @@ history.replaceState({ ox: true, tab, deviceId: selected }, '', location.pathnam
 let lastPollAttempt = 0, lastDetailAttempt = 0;
 setInterval(() => {
   syncHistoryRead();
-  const now = Date.now(), saving = pref('ox-refresh') === 'saving';
+  const now = Date.now(), saving = pref('ox-refresh') === 'saving' || smartCloud && (now-inputAt>60000 || linkBudget>0);
+  if (smartCloud && hiddenAt && now-hiddenAt>=180000 && !deliveryTasks.size && !Object.keys(pending).length) {
+    if(realtime.ready)realtime.close();return;
+  }
   // Best effort while the OS lets this page run. No silent push or keepalive
   // tricks: a frozen PWA catches up on resume/pageshow instead.
-  if (now - lastPollAttempt >= (realtime.ready ? 20000 : document.hidden ? (saving ? 60000 : 30000) : saving ? 15000 : 3000)) { lastPollAttempt = now; void refresh(); }
+  if (now - lastPollAttempt >= (document.hidden ? (saving ? 60000 : 30000) : realtime.ready ? 18000 : saving ? 15000 : 3000)) { lastPollAttempt = now; void refresh(); }
   if (!document.hidden && now - lastDetailAttempt >= (saving ? 30000 : 4000)) { lastDetailAttempt = now; void refreshDetail({ ifStale: true }); }
   connection();
 }, 1000);

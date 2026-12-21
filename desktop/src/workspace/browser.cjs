@@ -441,7 +441,7 @@ class Browsers{
     if(action==='open'){
       if(!openableUrl(i.url))fail('invalid');
       if(!v){
-        if(this.tabs.size>=12)fail('limit');const {WebContentsView}=require('electron');
+        const {WebContentsView}=require('electron');
         const origin=targetOrigin(i.url);
         v=new WebContentsView({webPreferences:{session:this.setup(origin),preload:path.join(__dirname,'browser-webgl-preload.cjs'),backgroundThrottling:false,nodeIntegration:false,nodeIntegrationInSubFrames:false,contextIsolation:true,sandbox:true,webSecurity:true,webviewTag:false,allowRunningInsecureContent:false,devTools:false,enableWebSQL:false,safeDialogs:true}});
         v.localOrigin=origin;

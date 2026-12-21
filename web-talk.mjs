@@ -1,3 +1,4 @@
+import { requestView } from './journal-view.mjs';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
@@ -138,7 +139,7 @@ export function createWebTalkRequest(workersDir, input, { trustedSourceDevice } 
   if (lockId && fd == null) throw new Error("talk request creation busy; retry later");
   try {
   if (idempotencyKey) {
-    const existing = readJsonl(webTalkRequestsFile(workersDir)).find(e => REQUEST_EVENT_TYPES.has(e.type) && e.idempotencyKey === idempotencyKey);
+    const existing = index.original(webTalkRequestsFile(workersDir), idempotencyKey);
     if (existing) {
       const shape = x => JSON.stringify([x.worker, x.message, x.from, x.mode, (x.attachments || []).map(a => a.id), x.attachmentMentions || [], normalizeSourceDevice(x.sourceDevice)]);
       if (shape(existing) !== shape({ worker, message, from, mode, attachments, attachmentMentions, sourceDevice })) throw new Error("talk idempotency conflict");
@@ -165,81 +166,62 @@ export function createWebTalkRequest(workersDir, input, { trustedSourceDevice } 
   } finally { if (lockId) releaseRequestLock(workersDir, lockId, fd); }
 }
 
-export function listWebTalkRequests(workersDir, { worker, limit = 200 } = {}) {
-  const events = readJsonl(webTalkRequestsFile(workersDir));
-  const byId = new Map();
-  const history = new Map();
-  for (const event of events) {
-    const id = event.id || event.requestId;
-    if (!id) continue;
-    if (!history.has(id)) history.set(id, []);
-    history.get(id).push(event);
-    if (REQUEST_EVENT_TYPES.has(event.type)) {
-      byId.set(id, {
-        ...event,
-        status: "pending",
-      });
-      continue;
-    }
-    const state = byId.get(id);
-    if (!state) continue;
-    if (event.type === "claimed") {
-      if (state.status === "pending") {
-        Object.assign(state, {
-          status: "processing",
-          claimedAt: event.claimedAt,
-          claimedBy: event.claimedBy || null,
-        });
-      }
-    } else if (event.type === "accepted") {
+const index = requestView(REQUEST_EVENT_TYPES, (state, event) => {
+  if (event.type === "claimed") {
+    if (state.status === "pending") {
       Object.assign(state, {
-        status: "accepted",
-        acceptedAt: event.acceptedAt,
-        jobId: event.jobId || null,
-        deliveryMode: event.deliveryMode || null,
-        resolvedMode: event.deliveryMode || null,
-        placement: event.placement || null,
-      });
-    } else if (event.type === "failed") {
-      Object.assign(state, {
-        status: "failed",
-        failedAt: event.failedAt,
-        error: event.error || "web talk request failed",
-      });
-    } else if (event.type === "edited") {
-      Object.assign(state, {
-        message: Object.prototype.hasOwnProperty.call(event, "message") ? event.message : state.message,
-        attachmentMentions: Object.prototype.hasOwnProperty.call(event, "attachmentMentions") ? event.attachmentMentions : state.attachmentMentions,
-        mode: event.mode || state.mode || "auto",
-        editedAt: event.editedAt,
-        editedBy: event.from || null,
-      });
-    } else if (event.type === "cancelled") {
-      Object.assign(state, {
-        status: "cancelled",
-        cancelledAt: event.cancelledAt,
-        cancelReason: event.reason || "web talk request cancelled",
-        cancelledBy: event.from || null,
+        status: "processing",
+        claimedAt: event.claimedAt,
+        claimedBy: event.claimedBy || null,
       });
     }
+  } else if (event.type === "accepted") {
+    Object.assign(state, {
+      status: "accepted",
+      acceptedAt: event.acceptedAt,
+      jobId: event.jobId || null,
+      deliveryMode: event.deliveryMode || null,
+      resolvedMode: event.deliveryMode || null,
+      placement: event.placement || null,
+    });
+  } else if (event.type === "failed") {
+    Object.assign(state, {
+      status: "failed",
+      failedAt: event.failedAt,
+      error: event.error || "web talk request failed",
+    });
+  } else if (event.type === "edited") {
+    Object.assign(state, {
+      message: Object.prototype.hasOwnProperty.call(event, "message") ? event.message : state.message,
+      attachmentMentions: Object.prototype.hasOwnProperty.call(event, "attachmentMentions") ? event.attachmentMentions : state.attachmentMentions,
+      mode: event.mode || state.mode || "auto",
+      editedAt: event.editedAt,
+      editedBy: event.from || null,
+    });
+  } else if (event.type === "cancelled") {
+    Object.assign(state, {
+      status: "cancelled",
+      cancelledAt: event.cancelledAt,
+      cancelReason: event.reason || "web talk request cancelled",
+      cancelledBy: event.from || null,
+    });
   }
-  return [...byId.values()]
-    .filter((request) => !worker || request.worker === worker)
-    .map((request) => ({ ...request, events: history.get(request.id) || [] }))
-    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
-    .slice(-Math.max(1, Number(limit) || 200));
+});
+
+export function listWebTalkRequests(workersDir, { worker, limit = 200 } = {}) {
+  return structuredClone(index.select(webTalkRequestsFile(workersDir), limit, r => !worker || r.worker === worker));
 }
 
 export function listPendingWebTalkRequests(workersDir, { limit = 50 } = {}) {
-  return listWebTalkRequests(workersDir, { limit: 10000 })
+  return structuredClone(index.select(webTalkRequestsFile(workersDir), 10000)
     .filter((request) => request.status === "pending")
-    .slice(0, Math.max(1, Number(limit) || 50));
+    .slice(0, Math.max(1, Number(limit) || 50)));
 }
 
 export function getWebTalkRequest(workersDir, requestId) {
   const id = String(requestId || "").trim();
   if (!id) return null;
-  return listWebTalkRequests(workersDir, { limit: 10000 }).find((request) => request.id === id) || null;
+  return structuredClone(index.select(webTalkRequestsFile(workersDir), 10000).find((request) => request.id === id) || null);
 }
 
 export function claimWebTalkRequest(workersDir, { requestId, claimedBy = "pi" } = {}) {

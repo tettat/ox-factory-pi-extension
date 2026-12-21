@@ -1,6 +1,6 @@
 # Ox Factory for Android
 
-Native Kotlin / Jetpack Compose client. This checkout contains 0.1.43-beta (version code 44) source, not a signed release.
+Native Kotlin / Jetpack Compose client. This checkout contains 0.1.45-beta (version code 46) source, not a signed release.
 
 Requires JDK 17, Android SDK 35, and the included Gradle wrapper. Set ANDROID_HOME, then on Windows:
 
