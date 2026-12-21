@@ -443,6 +443,84 @@
     if (firstEnabled) firstEnabled.focus();
   }
 
+  function openLibraryContextMenu({ employeeId, x, y, anchorEl }) {
+    if (!sessionContextMenuEl || !lastSnapshot || !lastSnapshot.capabilities.library || !employeeId) return;
+    const item = (lastSnapshot.libraryItems || []).find(e => e && e.id === employeeId)
+      || (lastSnapshot.activeLibrarySession && lastSnapshot.activeLibrarySession.id === employeeId ? lastSnapshot.activeLibrarySession : null);
+    if (!item) return;
+
+    hideBrowserImmediate();
+    sessionContextAnchorEl = anchorEl || null;
+    sessionContextMenuEl.replaceChildren();
+
+    const isManualUnread = Boolean(item.manualUnread);
+    const realUnread = fmt.normalizeUnreadCount(item.humanUnreadCount);
+    const items = [];
+    if (!isManualUnread) {
+      items.push({
+        label: '标为未读',
+        action: 'mark-unread',
+        disabled: false,
+        run: () => {
+          closeSessionContextMenu();
+          controller.markLibraryUnread(employeeId);
+        }
+      });
+      if (realUnread > 0 && lastSnapshot.capabilities.libraryMarkRead) {
+        items.push({
+          label: '标为已读',
+          action: 'mark-read',
+          disabled: false,
+          run: () => {
+            closeSessionContextMenu();
+            void controller.markLibraryRead(employeeId);
+          }
+        });
+      }
+    } else {
+      items.push({
+        label: '标为已读',
+        action: 'mark-read',
+        disabled: false,
+        run: () => {
+          closeSessionContextMenu();
+          void controller.markLibraryRead(employeeId);
+        }
+      });
+    }
+
+    for (const spec of items) {
+      const btn = node('button', 'context-menu-item', spec.label);
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitem');
+      btn.dataset.menuAction = spec.action;
+      btn.dataset.libraryId = employeeId;
+      btn.disabled = spec.disabled;
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        spec.run();
+      });
+      sessionContextMenuEl.append(btn);
+    }
+
+    sessionContextMenuEl.style.left = '0px';
+    sessionContextMenuEl.style.top = '0px';
+    sessionContextMenuEl.hidden = false;
+    sessionContextMenuOpen = true;
+
+    const rect = sessionContextMenuEl.getBoundingClientRect();
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+    const left = Math.min(Math.max(pad, Math.round(x)), Math.round(maxX));
+    const top = Math.min(Math.max(pad, Math.round(y)), Math.round(maxY));
+    sessionContextMenuEl.style.left = left + 'px';
+    sessionContextMenuEl.style.top = top + 'px';
+
+    const firstEnabled = sessionContextMenuEl.querySelector('button:not(:disabled)');
+    if (firstEnabled) firstEnabled.focus();
+  }
+
   function setDrawer(open) {
     const next = Boolean(open);
     if (next) hideBrowserImmediate();
@@ -491,9 +569,16 @@
     if (window.location.hash !== target) {
       hashSyncSuppressed = true;
       try {
-        if (target) window.location.hash = target;
-        else if (window.location.hash) window.history.replaceState(null, '', window.location.pathname);
-      } catch { /* ignore */ }
+        if (target) {
+          window.history.replaceState(null, '', window.location.pathname + target);
+        } else if (window.location.hash) {
+          window.history.replaceState(null, '', window.location.pathname);
+        }
+      } catch {
+        try {
+          if (target) window.location.hash = target;
+        } catch { /* ignore */ }
+      }
       window.setTimeout(() => { hashSyncSuppressed = false; }, 0);
     }
   }
@@ -970,11 +1055,27 @@
 
     el('sessions-count').textContent = String(snap.sessions.length);
     const libCountEl = el('library-count');
+    const libUnreadBadgeEl = el('library-unread-badge');
     if (snap.capabilities.library) {
       libCountEl.hidden = false;
       libCountEl.textContent = String(snap.libraryItems.length);
+      if (libUnreadBadgeEl) {
+        const totalUnread = fmt.normalizeUnreadCount(snap.libraryTotalUnreadCount);
+        const totalBadge = fmt.formatUnreadBadge(totalUnread);
+        if (totalBadge) {
+          libUnreadBadgeEl.textContent = totalBadge;
+          libUnreadBadgeEl.dataset.unreadCount = String(totalUnread);
+          libUnreadBadgeEl.setAttribute('aria-label', totalBadge + ' 条员工未读');
+          libUnreadBadgeEl.hidden = false;
+        } else {
+          libUnreadBadgeEl.textContent = '';
+          libUnreadBadgeEl.removeAttribute('data-unread-count');
+          libUnreadBadgeEl.hidden = true;
+        }
+      }
     } else {
       libCountEl.hidden = true;
+      if (libUnreadBadgeEl) libUnreadBadgeEl.hidden = true;
     }
 
     const isSessionsTab = snap.sidebarSection === 'sessions';
@@ -1442,17 +1543,32 @@
       }
     }
 
+    const unreadFilterBtn = el('library-unread-filter-btn');
+    if (unreadFilterBtn) {
+      const unreadEmpCount = fmt.normalizeUnreadCount(snap.libraryUnreadEmployeeCount);
+      const showFilter = Boolean(src.connected && (unreadEmpCount > 0 || snap.libraryUnreadOnly));
+      unreadFilterBtn.hidden = !showFilter;
+      unreadFilterBtn.setAttribute('aria-pressed', snap.libraryUnreadOnly ? 'true' : 'false');
+      unreadFilterBtn.textContent = unreadEmpCount > 0 ? ('未读 ' + unreadEmpCount) : '未读';
+    }
+
+    const visibleItems = Array.isArray(snap.libraryVisibleItems) ? snap.libraryVisibleItems : snap.libraryItems;
     const listEl = el('library-list');
     const existingRows = new Map(Array.from(listEl.children, li => [li.dataset.libraryId, li]));
-    const keepIds = new Set(snap.libraryItems.map(item => item.id));
+    const keepIds = new Set(visibleItems.map(item => item.id));
     for (const [id, li] of existingRows) {
       if (!keepIds.has(id)) li.remove();
     }
 
     let cursorNode = listEl.firstElementChild;
-    for (const item of snap.libraryItems) {
+    for (const item of visibleItems) {
       const sub = fmt.formatEmployeeListSubline(item);
-      const unreadText = fmt.formatUnreadBadge(item.humanUnreadCount);
+      const effUnread = fmt.normalizeUnreadCount(
+        typeof item.effectiveUnreadCount === 'number' ? item.effectiveUnreadCount : item.humanUnreadCount
+      );
+      const realUnread = fmt.normalizeUnreadCount(item.humanUnreadCount);
+      const isManualUnread = Boolean(item.manualUnread);
+      const unreadText = fmt.formatUnreadBadge(effUnread);
       const isCurrent = Boolean(snap.view === 'library' && snap.activeLibraryId === item.id);
       const hasDraft = Boolean(snap.libraryDraftIds && snap.libraryDraftIds.has(item.id));
       const isReadonly = !snap.capabilities.libraryTalk;
@@ -1462,6 +1578,8 @@
         sub.kind,
         sub.text,
         unreadText,
+        String(effUnread),
+        isManualUnread ? '1' : '0',
         avatarSrc,
         isCurrent ? '1' : '0',
         hasDraft ? '1' : '0',
@@ -1471,6 +1589,7 @@
       let li = existingRows.get(item.id);
       if (!li || libraryListRowSig.get(li) !== rowSig) {
         const fresh = document.createElement('li');
+        fresh.className = 'employee-list-row';
         fresh.dataset.libraryId = item.id;
         const btn = node('button', 'session-item-btn employee-list-btn');
         btn.type = 'button';
@@ -1487,8 +1606,9 @@
         topRow.append(node('span', 'session-item-title', item.title));
         if (unreadText) {
           const badge = node('span', 'unread-badge', unreadText);
-          badge.dataset.unreadCount = String(fmt.normalizeUnreadCount(item.humanUnreadCount));
-          badge.setAttribute('aria-label', unreadText + ' 条未读消息');
+          badge.dataset.unreadCount = String(effUnread);
+          badge.dataset.manualUnread = isManualUnread ? 'true' : 'false';
+          badge.setAttribute('aria-label', isManualUnread && realUnread === 0 ? '手动标为未读提醒' : (unreadText + ' 条未读消息'));
           topRow.append(badge);
         }
         copy.append(topRow);
@@ -1513,7 +1633,30 @@
           void controller.selectLibrarySession(item.id);
           if (isNarrow()) setDrawer(false);
         });
-        fresh.append(btn);
+        btn.addEventListener('contextmenu', e => {
+          e.preventDefault();
+          openLibraryContextMenu({ employeeId: item.id, x: e.clientX, y: e.clientY, anchorEl: btn });
+        });
+        btn.addEventListener('keydown', e => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+            e.preventDefault();
+            const r = btn.getBoundingClientRect();
+            openLibraryContextMenu({ employeeId: item.id, x: r.left + 16, y: r.bottom + 2, anchorEl: btn });
+          }
+        });
+
+        const menuBtn = node('button', 'employee-row-menu-btn', '⋯');
+        menuBtn.type = 'button';
+        menuBtn.dataset.libraryMenuId = item.id;
+        menuBtn.setAttribute('aria-label', item.title + ' 更多操作');
+        menuBtn.title = isManualUnread ? '标为已读' : '标为未读';
+        menuBtn.addEventListener('click', e => {
+          e.stopPropagation();
+          const r = menuBtn.getBoundingClientRect();
+          openLibraryContextMenu({ employeeId: item.id, x: r.right - 120, y: r.bottom + 4, anchorEl: menuBtn });
+        });
+
+        fresh.append(btn, menuBtn);
         libraryListRowSig.set(fresh, rowSig);
         if (li) {
           if (li === cursorNode) cursorNode = fresh;
@@ -1529,22 +1672,31 @@
     }
 
     const emptyBox = el('library-empty');
-    const showEmpty = !snap.libraryLoading && !isSearchingHost && snap.libraryItems.length === 0 && !snap.libraryError;
+    const showEmpty = !snap.libraryLoading && !isSearchingHost && visibleItems.length === 0 && !snap.libraryError;
     emptyBox.hidden = !showEmpty;
     if (showEmpty) {
       const emptyBtn = el('library-empty-choose-btn');
+      const showAllBtn = el('library-empty-show-all-btn');
       if (!src.connected) {
         el('library-empty-title').textContent = '未连接工厂目录';
         el('library-empty-desc').textContent = '选择现有目录后可浏览员工历史记录。';
         emptyBtn.hidden = !snap.capabilities.libraryChooseSource;
+        if (showAllBtn) showAllBtn.hidden = true;
+      } else if (snap.libraryUnreadOnly) {
+        el('library-empty-title').textContent = '暂无未读员工';
+        el('library-empty-desc').textContent = '当前没有未读消息或手动未读提醒。';
+        emptyBtn.hidden = true;
+        if (showAllBtn) showAllBtn.hidden = false;
       } else if (snap.libraryQuery.trim()) {
         el('library-empty-title').textContent = '没有匹配的员工';
         el('library-empty-desc').textContent = '试试换个关键词，或清空搜索框。';
         emptyBtn.hidden = true;
+        if (showAllBtn) showAllBtn.hidden = true;
       } else {
         el('library-empty-title').textContent = '暂无员工记录';
         el('library-empty-desc').textContent = '服务离线时仍可浏览已有历史。';
         emptyBtn.hidden = !snap.capabilities.libraryChooseSource;
+        if (showAllBtn) showAllBtn.hidden = true;
       }
     }
 
@@ -1605,11 +1757,17 @@
           const copy = node('div', 'employee-quick-copy');
           const topRow = node('div', 'employee-quick-top');
           topRow.append(node('span', 'employee-quick-name', item.title));
-          const unreadText = fmt.formatUnreadBadge(item.humanUnreadCount);
+          const effUnread = fmt.normalizeUnreadCount(
+            typeof item.effectiveUnreadCount === 'number' ? item.effectiveUnreadCount : item.humanUnreadCount
+          );
+          const realUnread = fmt.normalizeUnreadCount(item.humanUnreadCount);
+          const isManualUnread = Boolean(item.manualUnread);
+          const unreadText = fmt.formatUnreadBadge(effUnread);
           if (unreadText) {
             const badge = node('span', 'unread-badge', unreadText);
-            badge.dataset.unreadCount = String(fmt.normalizeUnreadCount(item.humanUnreadCount));
-            badge.setAttribute('aria-label', unreadText + ' 条未读消息');
+            badge.dataset.unreadCount = String(effUnread);
+            badge.dataset.manualUnread = isManualUnread ? 'true' : 'false';
+            badge.setAttribute('aria-label', isManualUnread && realUnread === 0 ? '手动标为未读提醒' : (unreadText + ' 条未读消息'));
             topRow.append(badge);
           }
           copy.append(topRow);
@@ -1624,6 +1782,17 @@
           chev.append(cloneIcon('icon-chevron-tpl'));
           btn.append(copy, chev);
           btn.addEventListener('click', () => { void controller.selectLibrarySession(item.id); });
+          btn.addEventListener('contextmenu', e => {
+            e.preventDefault();
+            openLibraryContextMenu({ employeeId: item.id, x: e.clientX, y: e.clientY, anchorEl: btn });
+          });
+          btn.addEventListener('keydown', e => {
+            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+              e.preventDefault();
+              const r = btn.getBoundingClientRect();
+              openLibraryContextMenu({ employeeId: item.id, x: r.left + 16, y: r.bottom + 2, anchorEl: btn });
+            }
+          });
           li.append(btn);
           lfrag.append(li);
         }
@@ -7367,7 +7536,7 @@
     }
   });
   document.addEventListener('contextmenu', e => {
-    if (sessionContextMenuOpen && sessionContextMenuEl && !sessionContextMenuEl.contains(e.target) && !e.target.closest('.session-item-btn')) {
+    if (sessionContextMenuOpen && sessionContextMenuEl && !sessionContextMenuEl.contains(e.target) && !e.target.closest('.session-item-btn, .employee-quick-card, .employee-row-menu-btn')) {
       closeSessionContextMenu();
     }
   });
@@ -8214,6 +8383,10 @@
   // Library List, Search, Detail & Branch
   el('library-choose-btn').addEventListener('click', () => { void controller.chooseLibrarySource(); });
   el('library-empty-choose-btn').addEventListener('click', () => { void controller.chooseLibrarySource(); });
+  el('library-empty-show-all-btn')?.addEventListener('click', () => { controller.setLibraryUnreadOnly(false); });
+  el('library-unread-filter-btn')?.addEventListener('click', () => {
+    controller.setLibraryUnreadOnly(!(lastSnapshot && lastSnapshot.libraryUnreadOnly));
+  });
   el('library-retry').addEventListener('click', () => { void controller.loadLibrary({ append: false }); });
   el('library-more-btn').addEventListener('click', () => { void controller.loadLibrary({ append: true }); });
 
@@ -9356,6 +9529,7 @@
 
   window.addEventListener('hashchange', () => {
     if (hashSyncSuppressed) return;
+    if (lastSnapshot && lastSnapshot.activeTab && fmt.buildHashRoute(lastSnapshot.activeTab) === window.location.hash) return;
     void controller.applyRoute(fmt.parseHashRoute(window.location.hash));
   });
 
