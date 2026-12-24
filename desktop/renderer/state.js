@@ -213,9 +213,13 @@
       for(const m of g.messages||[]){
         if(m.kind==='progress'&&rows.has(g.id+':a'))continue;
         const old=rows.get(m.id);
-        if(old?.kind==='steer'&&m.role==='user'&&(!m.kind||(old.streamId&&!m.streamId)))continue;
-        if(!old||old.text!==m.text||old.kind!==m.kind||old.time!==m.time||old.authorLabel!==m.authorLabel||old.streamId!==m.streamId||old.seq!==m.seq||fmt.chatAttachmentsSignature(old.attachments)!==fmt.chatAttachmentsSignature(m.attachments)){
-          rows.set(m.id,m);changed=true;
+        if(old?.kind==='steer'&&m.role==='user'&&(!m.kind||(old.streamId&&!m.streamId))){
+          if(m.receiptOutcome&&!old.receiptOutcome){rows.set(m.id,{...old,receiptOutcome:m.receiptOutcome});changed=true;}
+          continue;
+        }
+        if(!old||old.text!==m.text||old.kind!==m.kind||old.noticeStatus!==m.noticeStatus||(m.receiptOutcome&&old.receiptOutcome!==m.receiptOutcome)||old.time!==m.time||old.authorLabel!==m.authorLabel||old.streamId!==m.streamId||old.seq!==m.seq||fmt.chatAttachmentsSignature(old.attachments)!==fmt.chatAttachmentsSignature(m.attachments)){
+          // Keep the child job's explicit proof when a later parent echo wins display order.
+          rows.set(m.id,old?.receiptOutcome&&!m.receiptOutcome?{...m,receiptOutcome:old.receiptOutcome}:m);changed=true;
         }
       }
     }
@@ -3930,6 +3934,7 @@
             operationId: res.value.operationId || operationId,
             requestId: res.value.requestId || '',
             status,
+            ...(res.value.jobId ? {jobId:res.value.jobId} : {}),
             mode,
             text,
             ...(attachments.length > 0 ? { attachments } : {}),
@@ -3938,7 +3943,7 @@
             ...(typeof res.value.error === 'string' && res.value.error.trim() ? { error: res.value.error.trim() } : {})
           });
           emit({ type: 'library-talked', id, operationId });
-          if (['completed','delivered'].includes(status) && id === state.activeLibraryId && activeTab().kind==='library') {
+          if (['completed','delivered','failed','cancelled'].includes(status) && id === state.activeLibraryId && activeTab().kind==='library') {
             await loadLibraryDetail({ older: false, silent: true,patchLatest:true });
           }
           return res;
@@ -4015,9 +4020,9 @@
             ...(typeof res.value.error === 'string' && res.value.error.trim() ? { error: res.value.error.trim() } : {})
           });
           if(!quiet||status!==prev?.status||res.value.requestId!==prev?.requestId||res.value.jobId&&res.value.jobId!==prev?.jobId)emit({ type: 'library-receipt', id, operationId });
-          if (['completed','delivered'].includes(status) && !skipDetailRefresh && id === state.activeLibraryId && activeTab().kind==='library') {
+          if (['completed','delivered','failed','cancelled'].includes(status) && !skipDetailRefresh && id === state.activeLibraryId && activeTab().kind==='library') {
             await loadLibraryDetail({ older: false, silent: true,patchLatest:true });
-            if(!quiet)setNotice(status==='delivered'?'插话已送达。':'本轮已完成。', 'ok');
+            if(!quiet&&['completed','delivered'].includes(status))setNotice(status==='delivered'?'插话已送达。':'本轮已完成。', 'ok');
           }
           return res;
         }

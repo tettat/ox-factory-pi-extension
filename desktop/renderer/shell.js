@@ -92,6 +92,7 @@
   let lastRenderedLibraryRef = null;
   let lastRenderedLibraryId = '';
   let lastRenderedLibraryDecoSig = '';
+  let lastRenderedReceiptSig = '';
   const libraryRowData = new WeakMap();
   let lastRenderedLibraryDraftId = '';
   let lastRenderedQrKey = '';
@@ -2404,6 +2405,35 @@
     return files;
   }
 
+  // Local presentation preference only: IDs, never drafts, prompts or errors.
+  const dismissedKey = 'oxdesk-dismissed-notices-v1';
+  const dismissedNotices = new Set();
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(dismissedKey) || '[]');
+    if (Array.isArray(saved)) for (const key of saved.slice(-500)) {
+      if (typeof key === 'string' && key.length <= 768) dismissedNotices.add(key);
+    }
+  } catch { /* storage unavailable: retain dismissals for this window */ }
+
+  function employeeNoticeKey(snap, id) {
+    return JSON.stringify(['employee', snap.librarySource?.sourceId || snap.librarySource?.id || '', snap.activeLibraryId, id]);
+  }
+
+  function dismissButton(key, onDismiss) {
+    const button = node('button', 'ghost-btn compact-btn', '移除提示');
+    button.type = 'button';
+    button.dataset.action = 'dismiss-notice';
+    button.title = '仅在本机移除提示，不删除历史消息，也不会重新发送';
+    button.addEventListener('click', () => {
+      dismissedNotices.add(key);
+      if (dismissedNotices.size > 500) dismissedNotices.delete(dismissedNotices.values().next().value);
+      try { window.localStorage.setItem(dismissedKey, JSON.stringify([...dismissedNotices])); }
+      catch { /* keep in memory */ }
+      onDismiss();
+    });
+    return button;
+  }
+
   function renderTurnNode(turn, sessionId, providerName, decorators = [], { canConfigureCodex = false } = {}) {
     const li = node('li', 'turn-item');
     li.dataset.seq = String(turn.seq);
@@ -2430,9 +2460,9 @@
     }
     userWrap.append(userMeta, bubble);
     li.append(userWrap);
-    if (turn.state === 'sending') {
-      return li;
-    }
+    const noticeKey = JSON.stringify(['session', sessionId, turn.operationId || turn.seq]);
+    const dismissible = turn.state === 'failed' || turn.state === 'interrupted';
+    if (turn.state === 'sending' || (dismissible && dismissedNotices.has(noticeKey))) return li;
 
     const card = node('div', 'turn-assistant-card');
     card.setAttribute('data-state', turn.state);
@@ -2531,6 +2561,7 @@
       card.append(actions);
     }
 
+    if (dismissible) card.querySelector('.turn-card-actions').append(dismissButton(noticeKey, () => card.remove()));
     li.append(card);
     return li;
   }
@@ -3142,6 +3173,55 @@
     }
   }
 
+  function receiptNotice(snap, rec) {
+    const meta = fmt.receiptStatusMeta(rec.status);
+    const employeeId = snap.activeLibraryId;
+    const excBar = node('div', 'receipt-exception-bar');
+    excBar.setAttribute('data-tone', meta.tone);
+
+    const excLeft = node('div', 'receipt-exception-copy');
+    const badge = node('span', 'badge', meta.label);
+    badge.setAttribute('data-tone', meta.tone);
+    excLeft.append(badge);
+
+    const noteText = rec.status === 'unknown'
+      ? '暂未收到回执，请先检查状态，勿盲目重发。'
+      : rec.status === 'cancelled'
+        ? '本轮已停止，未自动重发。'
+        : (rec.error || '未能完成处理，未自动重发。');
+    excLeft.append(node('span', 'receipt-exception-note', noteText));
+    excBar.append(excLeft);
+
+    if (rec.status === 'unknown' && snap.capabilities.libraryReceipt) {
+      const chkBtn = node('button', 'ghost-btn compact-btn', rec.checking ? '检查中…' : '检查状态');
+      chkBtn.type = 'button';
+      chkBtn.disabled = Boolean(rec.checking);
+      chkBtn.addEventListener('click', () => {
+        void controller.checkLibraryReceipt(employeeId, rec.operationId);
+      });
+      excBar.append(chkBtn);
+    } else if ((rec.status === 'failed' || rec.status === 'cancelled') && rec.text) {
+      const refillBtn = node('button', 'ghost-btn compact-btn', '填回输入框');
+      refillBtn.type = 'button';
+      refillBtn.addEventListener('click', () => {
+        controller.setLibraryDraft(employeeId, rec.text);
+        libraryTalkInput.value = rec.text;
+        autoSizeTextarea(libraryTalkInput);
+        libraryTalkInput.focus();
+      });
+      excBar.append(refillBtn);
+    }
+    if (rec.status === 'failed' || rec.status === 'cancelled') {
+      const key = employeeNoticeKey(snap, rec.jobId || rec.operationId);
+      excBar.append(dismissButton(key, () => {
+        if (lastSnapshot?.view !== 'library' || lastSnapshot.activeLibraryId !== employeeId) return;
+        lastRenderedLibraryRef = null;
+        renderLibraryView(lastSnapshot);
+      }));
+    }
+    return excBar;
+  }
+
   function renderLibraryMessageNode(msg, providerName, decorators = [], decoSig = '') {
     const li = node('li', 'turn-item');
     li.dataset.msgId = msg.id;
@@ -3165,6 +3245,7 @@
         bubble.append(userMd);
       }
       userWrap.append(userMeta, bubble);
+      if (msg.receiptNotice) userWrap.append(receiptNotice(lastSnapshot, msg.receiptNotice));
       li.append(userWrap);
     } else {
       const card = node('div', 'turn-assistant-card');
@@ -3218,7 +3299,9 @@
       let li = existing.get(m.id);
       const prior = li && libraryRowData.get(li);
       const attChanged = !prior || fmt.chatAttachmentsSignature(prior.msg.attachments) !== fmt.chatAttachmentsSignature(m.attachments);
-      if (!prior || attChanged || prior.providerName !== providerName || prior.decoSig !== decoSig || prior.msg.role !== m.role || prior.msg.kind !== m.kind ||
+      if (!prior || attChanged || prior.msg.receiptNotice?.status !== m.receiptNotice?.status ||
+          prior.msg.receiptNotice?.error !== m.receiptNotice?.error || prior.msg.receiptNotice?.text !== m.receiptNotice?.text ||
+          prior.providerName !== providerName || prior.decoSig !== decoSig || prior.msg.role !== m.role || prior.msg.kind !== m.kind ||
           prior.msg.time !== m.time || prior.msg.authorLabel !== m.authorLabel) {
         const fresh = renderLibraryMessageNode(m, providerName, decorators, decoSig);
         if (li) { if (li === at) at = fresh; li.replaceWith(fresh); }
@@ -3245,18 +3328,9 @@
     }
   }
 
-  function renderLibraryReceipts(snap) {
+  function renderLibraryReceipts(snap, items) {
     const wrap = el('library-receipts-wrap');
     const list = el('library-receipts-list');
-    const shownMsgIds = new Set((snap.libraryMessages || []).map(m => m.id));
-    const items = (snap.activeLibraryReceipts || []).filter(r => {
-      if (!r) return false;
-      const isExc = fmt.isReceiptException(r.status);
-      if (!isExc && r.jobId && (shownMsgIds.has(r.jobId + ':a') || shownMsgIds.has(r.jobId + ':q'))) {
-        return false;
-      }
-      return true;
-    });
     if (items.length === 0) {
       wrap.hidden = true;
       list.replaceChildren();
@@ -3357,43 +3431,7 @@
       // Normal in-flight / completed messages carry ZERO redundant status pills in the message list.
       // Only per-message exceptions needing user awareness or action show explicit state & recovery controls.
       if (isExc) {
-        const meta = fmt.receiptStatusMeta(rec.status);
-        const excBar = node('div', 'receipt-exception-bar');
-        excBar.setAttribute('data-tone', meta.tone);
-
-        const excLeft = node('div', 'receipt-exception-copy');
-        const badge = node('span', 'badge', meta.label);
-        badge.setAttribute('data-tone', meta.tone);
-        excLeft.append(badge);
-
-        const noteText = rec.status === 'unknown'
-          ? '暂未收到回执，请先检查状态，勿盲目重发。'
-          : rec.status === 'cancelled'
-            ? '该消息已取消，不会继续执行。'
-            : (rec.error || '未能完成处理，未自动重发。');
-        excLeft.append(node('span', 'receipt-exception-note', noteText));
-        excBar.append(excLeft);
-
-        if (rec.status === 'unknown' && snap.capabilities.libraryReceipt) {
-          const chkBtn = node('button', 'ghost-btn compact-btn', rec.checking ? '检查中…' : '检查状态');
-          chkBtn.type = 'button';
-          chkBtn.disabled = Boolean(rec.checking);
-          chkBtn.addEventListener('click', () => {
-            void controller.checkLibraryReceipt(snap.activeLibraryId, rec.operationId);
-          });
-          excBar.append(chkBtn);
-        } else if ((rec.status === 'failed' || rec.status === 'cancelled') && rec.text) {
-          const refillBtn = node('button', 'ghost-btn compact-btn', '填回输入框');
-          refillBtn.type = 'button';
-          refillBtn.addEventListener('click', () => {
-            controller.setLibraryDraft(snap.activeLibraryId, rec.text);
-            libraryTalkInput.value = rec.text;
-            autoSizeTextarea(libraryTalkInput);
-            libraryTalkInput.focus();
-          });
-          excBar.append(refillBtn);
-        }
-        userWrap.append(excBar);
+        userWrap.append(receiptNotice(snap, rec));
       }
 
       li.append(userWrap);
@@ -3832,7 +3870,12 @@
       snap.libraryDetailLoading || Boolean(snap.libraryDetailError) || snap.libraryMessages.length > 0;
 
     const libDecoSig = JSON.stringify(snap.pluginMessageDecorators || []);
-    const changed = lastRenderedLibraryRef !== snap.libraryMessages || lastRenderedLibraryId !== snap.activeLibraryId || lastRenderedLibraryDecoSig !== libDecoSig;
+    const receipts = snap.activeLibraryReceipts || [];
+    const plan = fmt.planLibraryReceipts(snap.libraryMessages, receipts, id => dismissedNotices.has(employeeNoticeKey(snap, id)));
+    const receiptSig = JSON.stringify(receipts.filter(r => r.status === 'failed' || r.status === 'cancelled')
+      .map(r => [r.jobId, r.operationId, r.status, r.error]));
+    const changed = lastRenderedLibraryRef !== snap.libraryMessages || lastRenderedLibraryId !== snap.activeLibraryId ||
+      lastRenderedLibraryDecoSig !== libDecoSig || lastRenderedReceiptSig !== receiptSig;
     if (changed) {
       const prevHeight = pendingLibraryAnchor ? pendingLibraryAnchor.scrollHeight : 0;
       const prevTop = pendingLibraryAnchor ? pendingLibraryAnchor.scrollTop : 0;
@@ -3844,7 +3887,8 @@
       const anchor = follow && !nearBottom ? [...list.children].find(e => e.getBoundingClientRect().bottom > viewportTop) : null;
       const anchorTop = anchor?.getBoundingClientRect().top;
       if (lastRenderedLibraryId !== snap.activeLibraryId) list.replaceChildren();
-      patchLibraryRows(list, snap.libraryMessages, employeeName, snap.pluginMessageDecorators, libDecoSig);
+      patchLibraryRows(list, plan.messages, employeeName, snap.pluginMessageDecorators, libDecoSig);
+      lastRenderedReceiptSig = receiptSig;
       lastRenderedLibraryRef = snap.libraryMessages;
       lastRenderedLibraryId = snap.activeLibraryId;
       lastRenderedLibraryDecoSig = libDecoSig;
@@ -3864,7 +3908,7 @@
       }
     }
 
-    renderLibraryReceipts(snap);
+    renderLibraryReceipts(snap, plan.floating);
     if (snap.meta && (snap.meta.type === 'library-talking' || snap.meta.type === 'library-talked')) {
       libraryViewportEl.scrollTop = libraryViewportEl.scrollHeight;
     }

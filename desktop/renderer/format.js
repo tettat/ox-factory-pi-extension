@@ -178,6 +178,42 @@
     return status === 'failed' || status === 'unknown' || status === 'cancelled';
   }
 
+  // A receipt and the history row are different views of the same operation.
+  // Never match on text: sending identical messages is valid. A :q or a :a
+  // alone proves neither successful delivery nor successful processing.
+  function planLibraryReceipts(history, receipts, dismissed = () => false) {
+    const rows = new Map(history.map(m => [m.id, m]));
+    const notices = new Map(), omit = new Set(), floating = [];
+    for (const m of history) {
+      if (!m.noticeStatus || !m.jobId || m.id !== m.jobId + ':a') continue;
+      const q = rows.get(m.jobId + ':q');
+      if (!q || q.role !== 'user') continue;
+      omit.add(m.id);
+      if (!q.receiptOutcome && !dismissed(m.jobId)) {
+        notices.set(q.id, { jobId: m.jobId, status: m.noticeStatus, error: m.text, text: q.text });
+      }
+    }
+    for (const rec of receipts) {
+      if (!rec) continue;
+      const q = rec.jobId && rows.get(rec.jobId + ':q');
+      const a = rec.jobId && rows.get(rec.jobId + ':a');
+      if (rec.status === 'failed' || rec.status === 'cancelled') {
+        if (dismissed(rec.jobId || rec.operationId) || q?.receiptOutcome) continue;
+        if (q?.role === 'user') {
+          if (!notices.has(q.id)) notices.set(q.id, { ...rec, text: q.text || rec.text });
+          continue;
+        }
+      } else if (rec.status === 'unknown') {
+        if (q?.receiptOutcome) continue;
+      } else if (q || a) continue;
+      floating.push(rec);
+    }
+    const messages = omit.size || notices.size
+      ? history.filter(m => !omit.has(m.id)).map(m => notices.has(m.id) ? { ...m, receiptNotice: notices.get(m.id) } : m)
+      : history;
+    return { messages, floating };
+  }
+
   function summarizeEmployeeWorkState({
     canTalk = true,
     status = null,
@@ -3120,6 +3156,7 @@
     ASSIGNED_TASK_STATUS_META,
     assignedTaskStatusMeta,
     isReceiptException,
+    planLibraryReceipts,
     summarizeEmployeeWorkState,
     normalizeTimestampMs,
     normalizeEmployeePreview,
