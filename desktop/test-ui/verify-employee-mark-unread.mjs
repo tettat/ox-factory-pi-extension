@@ -250,7 +250,7 @@ async function waitFor(cdp, expr, desc) {
   `);
 }
 
-async function main() {
+export async function verifyEmployeePage(extraPreload = '', scenario = null) {
   const { server, url } = await startStaticServer();
   const { proc, userDataDir, pageWsUrl } = await launchChrome();
   const cdp = new CDPClient(pageWsUrl);
@@ -268,8 +268,15 @@ async function main() {
     cdp.on('Runtime.exceptionThrown', p => pageErrors.push(p.exceptionDetails?.text || JSON.stringify(p.exceptionDetails)));
     cdp.on('Log.entryAdded', p => { if (p.entry?.level === 'error') consoleErrors.push(p.entry.text || JSON.stringify(p.entry)); });
 
-    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PRELOAD_MOCK_SCRIPT });
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PRELOAD_MOCK_SCRIPT + ';' + extraPreload });
     await cdp.send('Page.navigate', { url });
+
+    if (scenario) {
+      await scenario(cdp, waitFor);
+      assert.deepEqual(consoleErrors, [], 'zero console errors under production CSP');
+      assert.deepEqual(pageErrors, [], 'zero uncaught page errors under production CSP');
+      return;
+    }
 
     // Switch sidebar to Employees tab and wait for rows
     await waitFor(cdp, `() => document.querySelector('#library-list button[data-library-id="emp-a"]')`, 'employee list rendered');
@@ -416,7 +423,7 @@ async function main() {
   }
 }
 
-main().catch(err => {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) verifyEmployeePage().catch(err => {
   console.error(err);
   process.exit(1);
 });

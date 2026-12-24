@@ -86,6 +86,12 @@ function project(j,blocks=[]){
   const result=clean(j.fullOutput||j.summary,64000).trim(),delivered=!ongoing&&receipt(result),final=!ongoing&&Boolean(result)&&!delivered;
   const rows=[];
   if(j.task)rows.push({id:id+':q',role:'user',text:clean(j.task,j.task.length),time:start,jobId:id,...(delivered?{kind:'steer',authorLabel:'我 · 插话'}:{})});
+  // Only this job can attest delivery. A parent may echo an attempted steer
+  // before the backend accepts it. Neither that echo nor a final error is proof.
+  if(rows.length&&!ongoing){
+    if(j.steerDelivery==='confirmed')rows[0].receiptOutcome='delivered';
+    else if(j.status==='done'||j.status==='completed')rows[0].receiptOutcome='completed';
+  }
   for(const b of blocks){
     if(!b||!['text','steer'].includes(b.type)||typeof b.id!=='string'||!b.id.startsWith(id+':'))continue;
     const seq=b.id.slice(id.length+1);if(!/^\d{1,10}$/.test(seq))continue;
@@ -94,7 +100,16 @@ function project(j,blocks=[]){
     rows.push({id:child?child+':q':id+':public:'+seq,jobId:child||id,streamId:id,seq:Number(seq),
       kind:steer?'steer':'progress',role:steer?'user':'assistant',...(steer?{authorLabel:'我 · 插话'}:{}),text,time:Date.parse(b.time)||start});
   }
-  if(final)rows.push({id:id+':a',jobId:id,role:'assistant',text:result,time:end,kind:'final'});
+  if(final){
+    const row={id:id+':a',jobId:id,role:'assistant',text:result,time:end,kind:'final'};
+    // finishJob copies an error into summary when there was no answer. Preserve
+    // that row for history consumers, but don't present it as a second AI answer.
+    if(!j.fullOutput&&result===clean(j.errorMessage||j.error,500).trim()){
+      if(['aborted','cancelled'].includes(j.status))row.noticeStatus='cancelled';
+      else if(['failed','stale','interrupted'].includes(j.status))row.noticeStatus='failed';
+    }
+    rows.push(row);
+  }
   return {id,active:ongoing,final,messages:rows};
 }
 module.exports={validId,active,isTalk,isAssignedTask,extractAssignedBy,extractAssignedTaskBody,assignedStatus,summarizeAssignedTask,projectAssignedTask,project};
